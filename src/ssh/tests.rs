@@ -104,11 +104,12 @@ async fn ssh_carries_git_output_stderr_and_nonzero_exit_without_wire_frames() ->
 #[tokio::test]
 async fn changed_ssh_host_key_is_rejected_even_when_enrollment_key_matches() -> Result<()> {
     let f = Fixture::new()?;
+    let guest = Device::open(f._dir.path().join("other-guest"), None)?;
     let mut pinned = f.host.peer().clone();
     pinned.ssh_key = f.guest.peer().ssh_key;
-    TrustStore::new(f.guest.root().into()).pin(&f.endpoint, &pinned)?;
+    TrustStore::new(guest.root().into()).pin(&f.endpoint, &pinned)?;
     let (stream, _stop, task) = f.start();
-    let error = connect(stream, &f.guest, &f.endpoint)
+    let error = connect(stream, &guest, &f.endpoint)
         .await
         .err()
         .context("changed key accepted")?;

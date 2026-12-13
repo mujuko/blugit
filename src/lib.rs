@@ -1,4 +1,4 @@
-//! Single-repository sharing. All production connections are authenticated.
+//! Single-repository sharing with host approval and pinned SSH keys.
 mod cli;
 pub mod client;
 pub mod connection_code;

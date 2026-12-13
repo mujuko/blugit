@@ -10,38 +10,56 @@ struct Fixture {
 }
 
 #[tokio::test]
-async fn enrollment_learns_share_and_pins_it_only_after_code_authentication() -> Result<()> {
+async fn invalid_registration_header_closes_connection_without_prompting() -> Result<()> {
     let f = Fixture::new()?;
-    let (server, mut codes) = f.server();
-    let (a, b) = tokio::io::duplex(67);
+    let (server, mut notices) = f.server();
+    let (a, b) = tokio::io::duplex(4096);
+    let mut guest: Connection = Box::new(b);
+    guest.write_all(b"BLUGIT/0\n").await?;
+    let error = server.accept(Box::new(a)).await.unwrap_err();
+    assert_eq!(error.to_string(), "invalid registration protocol header");
+    assert_eq!(guest.read(&mut [0]).await?, 0);
+    assert!(notices.try_recv().is_err());
+    assert!(f.share.members()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn approval_pins_keys_only_after_confirmation_and_repeat_join_skips_prompt() -> Result<()> {
+    let f = Fixture::new()?;
+    let (server, mut notices) = f.server();
     let trust = TrustStore::new(f.guest.root().into());
+    let (a, b) = tokio::io::duplex(67);
     let (host, guest) = tokio::join!(
         server.accept(Box::new(a)),
-        enroll_at(
-            Box::new(b),
-            &f.guest,
-            f.endpoint.contact(),
-            None,
-            |_| async {
-                assert!(trust.host(&f.endpoint)?.is_none());
-                codes.recv().await.context("no code")
-            }
-        )
+        enroll_at(Box::new(b), &f.guest, f.endpoint.contact(), None, |host| {
+            assert_eq!(host, f.host.peer());
+            assert!(trust.host(&f.endpoint).unwrap().is_none());
+            assert!(f.share.members().unwrap().is_empty());
+            let notice = notices.try_recv().unwrap();
+            assert_eq!(notice.peer, *f.guest.peer());
+            assert_eq!(notice.share, f.share.id());
+            notice.decision.send(true).unwrap();
+        })
+    );
+    assert_eq!(host?, *f.guest.peer());
+    let (endpoint, host) = guest?;
+    assert_eq!(endpoint, f.endpoint);
+    assert_eq!(host, *f.host.peer());
+    assert_eq!(trust.host(&endpoint)?.unwrap(), host);
+    assert_eq!(
+        f.share.member(&f.guest.peer().key)?.unwrap(),
+        *f.guest.peer()
+    );
+
+    let (a, b) = tokio::io::duplex(67);
+    let (host, guest) = tokio::join!(
+        server.accept(Box::new(a)),
+        enroll(Box::new(b), &f.guest, &f.endpoint)
     );
     host?;
-    let (endpoint, host) = guest?;
-    assert_eq!(endpoint.share, f.share.id());
-    assert_eq!(endpoint.address, f.endpoint.address);
-    assert_eq!(host.key, f.host.peer().key);
-    assert_eq!(trust.host(&endpoint)?.unwrap().key, host.key);
-    assert_eq!(
-        trust.host(&endpoint)?.unwrap().ssh_key,
-        f.host.peer().ssh_key
-    );
-    assert_eq!(
-        f.share.member(&f.guest.peer().key)?.unwrap().ssh_key,
-        f.guest.peer().ssh_key
-    );
+    guest?;
+    assert!(notices.try_recv().is_err());
     Ok(())
 }
 
@@ -50,7 +68,7 @@ async fn modified_share_or_ssh_keys_fail_authentication_and_are_not_saved() -> R
     for tamper in ["share", "host_ssh", "guest_ssh"] {
         let f = Fixture::new()?;
         let bogus_share = ShareId::generate();
-        let (server, mut codes) = f.server();
+        let (server, mut notices) = f.server();
         let (a, relay_host) = tokio::io::duplex(4096);
         let (relay_guest, b) = tokio::io::duplex(4096);
         let relay = async {
@@ -85,13 +103,14 @@ async fn modified_share_or_ssh_keys_fail_authentication_and_are_not_saved() -> R
                     &f.guest,
                     f.endpoint.contact(),
                     None,
-                    |_| async { codes.recv().await.context("no code") }
+                    |_| panic!("tampering triggered an approval prompt")
                 ),
                 relay
             )
         })
         .await?;
         relay?;
+        assert!(notices.try_recv().is_err());
         assert!(host.is_err() && guest.is_err());
         assert!(f.share.members()?.is_empty());
         let trust = TrustStore::new(f.guest.root().into());
@@ -124,136 +143,145 @@ impl Fixture {
             endpoint,
         })
     }
-    fn server(&self) -> (Server, tokio::sync::mpsc::UnboundedReceiver<Code>) {
+    fn server(
+        &self,
+    ) -> (
+        Server,
+        tokio::sync::mpsc::UnboundedReceiver<EnrollmentNotice>,
+    ) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         (
             Server::new(
                 self.host.clone(),
                 self.share.clone(),
-                Arc::new(move |notice| {
-                    let _ = tx.send(notice.code);
+                Arc::new(move |n| {
+                    let _ = tx.send(n);
                 }),
             ),
             rx,
         )
     }
-    async fn register(&self, wrong: bool) -> Result<()> {
-        let (server, mut codes) = self.server();
-        let (a, b) = tokio::io::duplex(67);
-        let (host, guest) = timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                server.accept(Box::new(a)),
-                enroll(Box::new(b), &self.guest, &self.endpoint, |_| async move {
-                    let code = codes.recv().await.context("no host code")?;
-                    if wrong {
-                        Code::parse(&format!(
-                            "{:06}",
-                            (code.as_str().parse::<u32>()? + 1) % 1_000_000
-                        ))
-                    } else {
-                        Ok(code)
-                    }
-                })
-            )
-        })
-        .await?;
-        if wrong {
-            ensure!(host.is_err() && guest.is_err(), "wrong code accepted");
-        } else {
-            host?;
-            ensure!(guest?.key == self.host.peer().key, "wrong host pinned");
-        }
-        Ok(())
-    }
 }
 
 #[tokio::test]
-async fn wrong_code_never_pins_either_identity() -> Result<()> {
-    let f = Fixture::new()?;
-    f.register(true).await?;
-    assert!(f.share.members()?.is_empty());
-    assert!(
-        TrustStore::new(f.guest.root().into())
-            .host(&f.endpoint)?
-            .is_none()
-    );
+async fn wrong_repository_or_changed_host_keys_never_prompt_or_overwrite() -> Result<()> {
+    for case in ["share", "device", "ssh"] {
+        let f = Fixture::new()?;
+        let (server, mut notices) = f.server();
+        let mut endpoint = f.endpoint.clone();
+        let mut pinned = f.host.peer().clone();
+        match case {
+            "share" => endpoint.share = ShareId::generate(),
+            "device" => pinned.key = [42; 32],
+            _ => pinned.ssh_key = [42; 32],
+        }
+        let trust = TrustStore::new(f.guest.root().into());
+        trust.pin(&endpoint, &pinned)?;
+        let (a, b) = tokio::io::duplex(4096);
+        let (host, guest) = tokio::join!(
+            server.accept(Box::new(a)),
+            enroll(Box::new(b), &f.guest, &endpoint)
+        );
+        assert!(host.is_err() && guest.is_err());
+        assert!(notices.try_recv().is_err());
+        assert!(f.share.members()?.is_empty());
+        assert_eq!(trust.host(&endpoint)?.unwrap(), pinned);
+        if case != "share" {
+            assert!(trust.pin(&endpoint, f.host.peer()).is_err());
+        }
+    }
     Ok(())
 }
+
 #[tokio::test]
-async fn wrong_repository_never_issues_a_code_or_grants_access() -> Result<()> {
+async fn same_device_cannot_replace_its_registered_ssh_key() -> Result<()> {
     let f = Fixture::new()?;
-    let (server, mut codes) = f.server();
+    let mut known = f.guest.peer().clone();
+    known.ssh_key = [43; 32];
+    f.share.grant(&known)?;
+    let (server, mut notices) = f.server();
     let (a, b) = tokio::io::duplex(4096);
-    let mut wrong = f.endpoint.clone();
-    wrong.share = ShareId::generate();
     let (host, guest) = tokio::join!(
         server.accept(Box::new(a)),
-        enroll(Box::new(b), &f.guest, &wrong, |_| async {
-            bail!("must not ask for a code")
-        })
+        enroll(Box::new(b), &f.guest, &f.endpoint)
     );
-    assert!(host.is_err());
-    assert!(guest.is_err());
-    assert!(codes.try_recv().is_err());
-    assert!(f.share.members()?.is_empty());
+    assert!(host.is_err() && guest.is_err());
+    assert!(notices.try_recv().is_err());
+    assert_eq!(f.share.members()?, vec![known]);
     Ok(())
 }
+
 #[tokio::test(start_paused = true)]
-async fn expiry_and_cancellation_do_not_create_permissions() -> Result<()> {
+async fn expiry_disconnect_and_denial_never_grant_and_release_the_slot() -> Result<()> {
     let f = Fixture::new()?;
-    let (mut server, mut codes) = f.server();
-    server.gate.lifetime = Duration::from_secs(3);
-    let (a, b) = tokio::io::duplex(4096);
-    let (host, guest) = tokio::join!(
-        server.accept(Box::new(a)),
-        enroll(Box::new(b), &f.guest, &f.endpoint, |_| async move {
-            let code = codes.recv().await.context("no code")?;
-            tokio::time::sleep(Duration::from_secs(4)).await;
-            Ok(code)
-        })
-    );
-    assert!(host.is_err());
-    assert!(guest.is_err());
-    assert!(f.share.members()?.is_empty());
-    let (server, _codes) = f.server();
-    let (a, b) = tokio::io::duplex(4096);
-    let (host, guest) = tokio::join!(
-        server.accept(Box::new(a)),
-        timeout(
-            Duration::from_secs(1),
-            enroll(
-                Box::new(b),
-                &f.guest,
-                &f.endpoint,
-                |_| std::future::pending::<Result<Code>>()
+    let (server, mut notices) = f.server();
+    for scenario in ["expiry", "disconnect", "deny"] {
+        let (a, b) = tokio::io::duplex(4096);
+        let (host, guest) = tokio::join!(server.accept(Box::new(a)), async {
+            let limit = if scenario == "disconnect" {
+                Duration::from_secs(1)
+            } else {
+                APPROVAL_TIMEOUT + HANDSHAKE_TIMEOUT
+            };
+            timeout(
+                limit,
+                enroll_at(Box::new(b), &f.guest, f.endpoint.contact(), None, |_| {
+                    if scenario == "deny" {
+                        notices.try_recv().unwrap().decision.send(false).unwrap();
+                    }
+                }),
             )
-        )
-    );
-    assert!(host.is_err());
-    assert!(guest.is_err());
-    assert!(f.share.members()?.is_empty());
+            .await
+        });
+        assert!(host.is_err());
+        if scenario == "disconnect" {
+            assert!(guest.is_err());
+        } else {
+            let error = guest?.unwrap_err().to_string();
+            assert!(
+                error.contains(if scenario == "deny" {
+                    "declined"
+                } else {
+                    "expired"
+                }),
+                "{error}"
+            );
+        }
+        if scenario != "deny" {
+            assert!(notices.try_recv()?.decision.send(true).is_err());
+        }
+        assert!(f.share.members()?.is_empty());
+        assert!(
+            TrustStore::new(f.guest.root().into())
+                .host(&f.endpoint)?
+                .is_none()
+        );
+    }
     Ok(())
 }
 
 #[tokio::test]
 async fn registration_flushes_the_buffered_bridge_before_returning() -> Result<()> {
     let f = Fixture::new()?;
-    let (server, mut codes) = f.server();
+    let (server, mut notices) = f.server();
     let (a, b) = tokio::io::duplex(4096);
     let (host, guest) = timeout(Duration::from_secs(5), async {
         tokio::join!(
             server.accept(Box::new(a)),
-            enroll(
+            enroll_at(
                 BufferedBridge::wrap(b),
                 &f.guest,
-                &f.endpoint,
-                |_| async move { codes.recv().await.context("no code") }
+                f.endpoint.contact(),
+                None,
+                |_| {
+                    notices.try_recv().unwrap().decision.send(true).unwrap();
+                }
             )
         )
     })
     .await?;
     host?;
-    assert_eq!(guest?.key, f.host.peer().key);
+    assert_eq!(guest?.1.key, f.host.peer().key);
     assert!(f.share.member(&f.guest.peer().key)?.is_some());
     Ok(())
 }

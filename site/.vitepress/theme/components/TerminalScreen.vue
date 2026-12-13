@@ -8,7 +8,7 @@
  *     :lines="[
  *       'Sharing ./demo.git',
  *       ['  Connection code: 00MX-8433-A77D', 'これをゲストに伝える'],
- *       { text: 'Six-digit code: ', input: '123456', note: '番号を入力' },
+ *       { text: '', input: 'y', note: '申請を承認' },
  *     ]"
  *   />
  *

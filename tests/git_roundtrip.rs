@@ -15,7 +15,8 @@ struct RunningHost {
     child: Child,
     address: String,
     code: String,
-    codes: mpsc::Receiver<String>,
+    prompts: mpsc::Receiver<()>,
+    input: std::sync::Mutex<Option<std::process::ChildStdin>>,
 }
 impl RunningHost {
     fn start(repository: &Path, state: &Path) -> Self {
@@ -26,6 +27,7 @@ impl RunningHost {
             .arg("__test-host")
             .arg(repository)
             .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(unix)]
@@ -36,11 +38,12 @@ impl RunningHost {
         let mut child = command.spawn().unwrap();
         let stderr = child.stderr.take().unwrap();
         let stdout = child.stdout.take().unwrap();
-        let (code_tx, codes) = mpsc::channel();
+        let (prompt_tx, prompts) = mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if let Some(code) = line.trim().strip_prefix("Six-digit code: ") {
-                    let _ = code_tx.send(code.to_owned());
+                if line.trim().starts_with("Allow read/write access to ") && line.contains("[y/N]")
+                {
+                    let _ = prompt_tx.send(());
                 } else {
                     eprintln!("{line}");
                 }
@@ -56,10 +59,11 @@ impl RunningHost {
             let _ = tx.send(lines);
         });
         let mut host = Self {
+            input: std::sync::Mutex::new(child.stdin.take()),
             child,
             address: String::new(),
             code: String::new(),
-            codes,
+            prompts,
         };
         let lines = rx
             .recv_timeout(Duration::from_secs(10))
@@ -71,6 +75,12 @@ impl RunningHost {
             .unwrap()
             .to_owned();
         host
+    }
+    fn respond(&self, answer: &str) {
+        self.prompts
+            .recv_timeout(Duration::from_secs(10))
+            .expect("host did not ask for approval");
+        writeln!(self.input.lock().unwrap().as_mut().unwrap(), "{answer}").unwrap();
     }
     fn stop(&mut self) {
         let _ = self.child.kill();
@@ -132,7 +142,7 @@ impl Harness {
         );
     }
     fn join(&self) {
-        let output = self.enroll("demo", false);
+        let output = self.enroll("demo", "y");
         assert!(
             output.status.success(),
             "join: {}",
@@ -140,11 +150,16 @@ impl Harness {
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("git clone blugit://demo"));
     }
-    fn enroll(&self, name: &str, wrong_code: bool) -> Output {
-        self.enroll_at(&self.host, name, wrong_code)
+    fn enroll(&self, name: &str, answer: &str) -> Output {
+        self.enroll_at(&self.host, name, answer)
     }
-    fn enroll_at(&self, host: &RunningHost, name: &str, wrong_code: bool) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_blugit"))
+    fn enroll_at(&self, host: &RunningHost, name: &str, answer: &str) -> Output {
+        let child = self.request(host, name);
+        host.respond(answer);
+        child.wait_with_output().unwrap()
+    }
+    fn request(&self, host: &RunningHost, name: &str) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_blugit"))
             .arg("--state-dir")
             .arg(&self.guest_state)
             .arg("join")
@@ -152,22 +167,11 @@ impl Harness {
             .arg(name)
             .env("BLUGIT_TEST_ADDR", &host.address)
             .env("NO_COLOR", "1")
-            .stdin(Stdio::piped())
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap();
-        let code = host
-            .codes
-            .recv_timeout(Duration::from_secs(10))
-            .expect("host did not issue a code");
-        let code = if wrong_code {
-            format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000)
-        } else {
-            code
-        };
-        writeln!(child.stdin.take().unwrap(), "{code}").unwrap();
-        child.wait_with_output().unwrap()
+            .unwrap()
     }
     fn git(&self, cwd: &Path, args: &[&OsStr]) -> Output {
         let mut c = Command::new("git");
@@ -222,8 +226,24 @@ impl Harness {
 }
 
 #[test]
-fn wrong_confirmation_and_bad_connection_code_never_register_a_name() {
-    let mut h = Harness::new();
+fn approval_is_scoped_to_one_connection_and_eof_denies() {
+    let h = Harness::new();
+    let first = h.request(&h.host, "first");
+    h.host
+        .prompts
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap();
+    let other = h.request(&h.host, "other").wait_with_output().unwrap();
+    assert!(!other.status.success());
+    assert!(String::from_utf8_lossy(&other.stderr).contains("another registration is pending"));
+    drop(h.host.input.lock().unwrap().take());
+    assert!(!first.wait_with_output().unwrap().status.success());
+    assert!(!h.guest_state.join("hosts").exists());
+}
+
+#[test]
+fn host_denial_and_bad_connection_code_never_register_a_name() {
+    let h = Harness::new();
     let mut bad = h.host.code.clone().into_bytes();
     let last = bad.last_mut().unwrap();
     *last = if *last == b'0' { b'1' } else { b'0' };
@@ -235,13 +255,16 @@ fn wrong_confirmation_and_bad_connection_code_never_register_a_name() {
         .unwrap();
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("checksum mismatch"));
-    assert!(h.host.codes.try_recv().is_err());
-    let failed = h.enroll("demo", true);
-    assert!(!failed.status.success());
-    assert!(!h.guest_state.join("aliases/alias-demo.json").exists());
-    assert!(!h.guest_state.join("hosts").exists());
-    h.host.stop();
-    h.host = RunningHost::start(&h.repository, &h.host_state);
+    assert!(h.host.prompts.try_recv().is_err());
+    for answer in ["n", "", "yes?"] {
+        let failed = h.enroll("demo", answer);
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("host declined registration"));
+        assert!(!h.guest_state.join("aliases/alias-demo.json").exists());
+        assert!(!h.guest_state.join("hosts").exists());
+        let peers = h.host_cli(&[OsStr::new("peers"), h.repository.as_os_str()]);
+        assert!(String::from_utf8_lossy(&peers.stdout).contains("No registered devices"));
+    }
     h.join();
     h.ok(&h.root, &["clone", "blugit://DEMO", "work"]);
 }
@@ -265,9 +288,9 @@ fn existing_name_keeps_its_repository_when_host_switches_shares() {
         .unwrap();
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("share ID does not match"));
-    assert!(h.host.codes.try_recv().is_err());
+    assert!(h.host.prompts.try_recv().is_err());
     assert_eq!(fs::read(&alias_path).unwrap(), before);
-    let output = h.enroll("other", false);
+    let output = h.enroll("other", "Y");
     assert!(
         output.status.success(),
         "{}",
@@ -315,6 +338,9 @@ fn restart_revocation_and_repository_switch_preserve_boundaries() {
     let denied = h.git(&h.root.join("work"), &[OsStr::new("fetch")]);
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("not registered"));
+    assert!(!h.enroll("demo", "n").status.success());
+    h.join();
+    h.ok(&h.root.join("work"), &["fetch"]);
     assert!(h.repository.join("HEAD").exists());
     h.host.stop();
     let other = h.root.join("other.git");
@@ -440,7 +466,7 @@ fn moved_channel_is_authenticated_and_cached_without_reenrollment() {
     let wrong_share = RunningHost::start(&other_repo, &same_host_state);
     // The same guest is authorized for both repositories. Host-key checking
     // and device authentication alone must not select the wrong share.
-    let enrolled = h.enroll_at(&wrong_share, "other", false);
+    let enrolled = h.enroll_at(&wrong_share, "other", "Y");
     assert!(
         enrolled.status.success(),
         "{}",
@@ -462,8 +488,8 @@ fn moved_channel_is_authenticated_and_cached_without_reenrollment() {
     );
     assert_eq!(fs::read(&trust_path).unwrap(), pinned);
     assert!(
-        h.host.codes.try_recv().is_err(),
-        "rediscovery must not issue an enrollment code"
+        h.host.prompts.try_recv().is_err(),
+        "rediscovery must not require approval"
     );
     h.routes = Some(serde_json::json!({"12":h.host.address}).to_string());
     h.ok(&h.root.join("resolved-work"), &["fetch"]);

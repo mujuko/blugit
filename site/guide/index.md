@@ -125,13 +125,13 @@ Git講座の地図のリモートが、**Bluetooth の先にあるホストのPC
 
 <Slide>
 
-## 住所・合言葉・合鍵
+## 接続から登録まで
 
-| たとえ | 実際のもの | ポイント |
+| 手順 | 操作する人 | 何をするか |
 |---|---|---|
-| 住所 | 接続コード（`00MX-8433-A77D`） | 秘密ではない。知られても登録はできない |
-| その場限りの合言葉 | 6桁の確認番号 | 1回限り・180秒で無効。ホストの人から直接聞く |
-| 合鍵 | 登録のときに保存される鍵 | 2回目からは自動で確かめ合う。取り消せる |
+| 申請 | ゲスト | ホストから聞いた接続コードで `join` を実行する |
+| 承認 | ホスト | 相手を確認し、読み書きを許可するなら `y` を入力する |
+| 登録 | 両方のPC | お互いの鍵を保存する。次回からは自動で照合する |
 
 </Slide>
 
@@ -147,7 +147,7 @@ Git講座の地図のリモートが、**Bluetooth の先にあるホストのPC
 <div><b>git clone</b><small>あとはいつものGit</small></div>
 </div>
 
-<p class="center">登録は最初の1回だけ。2回目からは、接続コードも確認番号もいりません。</p>
+<p class="center">登録は最初の1回だけ。2回目からは、接続コードも承認もいりません。</p>
 
 </Slide>
 
@@ -250,44 +250,42 @@ Git講座の地図のリモートが、**Bluetooth の先にあるホストのPC
 
 <Slide>
 
-## 確認番号は、ホストの画面に出る
+## ホストが申請を承認する
 
 <div class="screens">
 
 <TerminalScreen
   who="guest"
   :lines="[
-    'Registration requested from &quot;HOST-PC&quot;.',
-    '',
-    'Ask the host operator for the code.',
-    ['Six-digit code: ', '番号の入力を待っています'],
+    ['Waiting for approval from &quot;HOST-PC&quot; [3f9a1c2b7d4e]...', 'そのまま待ちます'],
+    ['  This device: &quot;GUEST-PC&quot; [a7b83c10de42]', '自分のPCの名前とID'],
   ]"
 />
 
 <TerminalScreen
   who="host"
   :lines="[
-    ['! Registration requested from &quot;GUEST-PC&quot;', '申請してきたPCの名前'],
-    ['  Six-digit code: 482915', '確認番号'],
-    '  One attempt. Expires in 180 seconds.',
+    ['! Registration requested from &quot;GUEST-PC&quot; [a7b83c10de42]', '申請してきたPCの名前とID'],
+    '  Allow read/write access to &quot;demo.git&quot;? [y/N] (180s)',
+    { text: '', input: 'y', note: '読み書きを許可するなら y を入力して Enter' },
   ]"
 />
 
 </div>
 
-<Handoff from="host" to="guest">PCの名前を確かめてから、6桁の番号を伝える</Handoff>
+::: warning 承認する前に
+目の前の相手が申請したことを確かめてください。迷ったら両方の画面の端末IDを見比べましょう。断るときは Enter だけを押します。
+:::
 
 </Slide>
 
 <Slide>
 
-## ゲストが番号を入力して、登録完了
+## ゲストの画面で登録完了を確認する
 
 <TerminalScreen
   who="guest"
   :lines="[
-    { text: 'Six-digit code: ', input: '482915', note: 'ホストから聞いた番号を入力して Enter' },
-    '',
     ['✓ Registered with HOST-PC [3f9a1c2b7d4e] as demo.', 'この表示が出たら登録完了'],
     '',
     'To clone the repository:',
@@ -295,9 +293,7 @@ Git講座の地図のリモートが、**Bluetooth の先にあるホストのPC
   ]"
 />
 
-::: warning 番号を伝える前に
-近くの別の人が同じ接続コードで申請することもあります。表示されたPCの名前が目の前の相手のものか、対面で確かめてから伝えましょう。
-:::
+申請は1台ずつ。180秒以内に承認されなかったら、同じ `blugit join` で申し込み直せます。
 
 </Slide>
 

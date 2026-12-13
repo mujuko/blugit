@@ -5,7 +5,7 @@ use crate::{
     git,
     model::Peer,
     platform,
-    protocol::{Code, EnrollmentNotice, Notify},
+    protocol::{APPROVAL_TIMEOUT, EnrollmentNotice, Notify},
     server::{self, Host, Shutdown},
     storage::{Alias, Device, FileLock, ShareStore},
 };
@@ -13,9 +13,9 @@ use anstyle::{AnsiColor, Effects, Style};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{
-    io::Write,
+    io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tokio::sync::watch;
 
@@ -45,7 +45,7 @@ enum Command {
         #[arg(long)]
         channel: Option<Channel>,
     },
-    /// Register with a host's connection code, then enter its six-digit confirmation
+    /// Request registration and wait for the host to approve this device
     Join {
         code: ConnectionCode,
         /// Local name used by git clone blugit://NAME
@@ -68,17 +68,77 @@ enum Command {
     TestHost { repository: PathBuf },
 }
 
-fn notice() -> Notify {
-    Arc::new(|n: EnrollmentNotice| {
-        anstream::eprintln!(
-            "\n{ATTENTION}!{ATTENTION:#} {BOLD}Registration requested{BOLD:#} from {:?} [{}]\
-             \n  Six-digit code: {HIGHLIGHT}{}{HIGHLIGHT:#}\
-             \n  One attempt. Expires in 180 seconds.",
-            n.peer.name,
-            n.peer.short_id(),
-            n.code.as_str()
-        )
-    })
+// Keep the cancelled prompt until its line has been consumed. A delayed "y"
+// for a disconnected guest must never approve the next guest.
+#[derive(Default)]
+enum ApprovalInput {
+    #[default]
+    Idle,
+    Prompt(tokio::sync::oneshot::Sender<bool>),
+    Clear(EnrollmentNotice),
+    Closed,
+}
+
+impl ApprovalInput {
+    fn request(&mut self, notice: EnrollmentNotice, repository: &Path) {
+        match self {
+            Self::Closed => {
+                anstream::eprintln!("Cannot approve registration: standard input is closed.");
+            }
+            Self::Idle => {
+                let peer = notice.peer;
+                anstream::eprintln!(
+                    "\n{ATTENTION}!{ATTENTION:#} {BOLD}Registration requested{BOLD:#} from {:?} [{}]\n  Allow read/write access to {:?}? [y/N] ({}s)",
+                    peer.name,
+                    peer.short_id(),
+                    repository,
+                    APPROVAL_TIMEOUT.as_secs()
+                );
+                *self = Self::Prompt(notice.decision);
+            }
+            Self::Prompt(_) | Self::Clear(_) => {
+                anstream::eprintln!("Previous request ended. Press Enter to show the new request.");
+                *self = Self::Clear(notice);
+            }
+        }
+    }
+
+    fn answer(&mut self, line: &str, repository: &Path) {
+        match std::mem::take(self) {
+            Self::Prompt(decision) => {
+                let _ = decision.send(line.trim().eq_ignore_ascii_case("y"));
+            }
+            Self::Clear(notice) if !notice.decision.is_closed() => self.request(notice, repository),
+            _ => {}
+        }
+    }
+}
+
+fn approvals(repository: &Path) -> Result<Notify> {
+    // A dedicated reader discards unsolicited lines and never blocks the runtime on shutdown.
+    let input = Arc::new(Mutex::new(ApprovalInput::Idle));
+    let reader = Arc::downgrade(&input);
+    let path = repository.to_owned();
+    std::thread::Builder::new()
+        .name("blugit-approval".into())
+        .spawn(move || {
+            loop {
+                let mut line = String::new();
+                let read = io::stdin().read_line(&mut line);
+                let Some(input) = reader.upgrade() else { break };
+                let mut input = input.lock().unwrap();
+                if !matches!(read, Ok(n) if n > 0) {
+                    *input = ApprovalInput::Closed;
+                    break;
+                }
+                input.answer(&line, &path);
+            }
+        })
+        .context("start approval input reader")?;
+    let path = repository.to_owned();
+    Ok(Arc::new(move |notice| {
+        input.lock().unwrap().request(notice, &path)
+    }))
 }
 
 fn suggested_alias(repository: &Path) -> Alias {
@@ -162,8 +222,12 @@ pub async fn run() -> Result<u8> {
                 channel: Channel::try_from(listener.channel)?,
             });
             print_host(&repository, device.peer(), code, channel.is_none());
-            let result =
-                server::run(listener, Arc::new(Host::new(device, share, notice())), rx).await;
+            let result = server::run(
+                listener,
+                Arc::new(Host::new(device, share, approvals(&repository)?)),
+                rx,
+            )
+            .await;
             signals.abort();
             result?;
         }
@@ -193,7 +257,7 @@ pub async fn run() -> Result<u8> {
             let (rx, signals) = signals();
             let result = server::run(
                 Tcp(listener),
-                Arc::new(Host::new(device, share, notice())),
+                Arc::new(Host::new(device, share, approvals(&repository)?)),
                 rx,
             )
             .await;
@@ -222,23 +286,14 @@ async fn execute(command: Command, root: PathBuf) -> Result<()> {
         }
         Command::Join { code, name } => {
             let device = Device::open(root, None)?;
-            let host = client::enroll(&device, code.0, &name, |host| async move {
+            let host = client::enroll(&device, code.0, &name, |host| {
                 anstream::eprintln!(
-                    "{BOLD}Registration requested{BOLD:#} from {:?}.\n\n\
-                     Ask the host operator for the code.",
-                    host.name
+                    "Waiting for approval from {:?} [{}]...\n  This device: {:?} [{}]",
+                    host.name,
+                    host.short_id(),
+                    device.peer().name,
+                    device.peer().short_id()
                 );
-                anstream::eprint!("{BOLD}Six-digit code:{BOLD:#} ");
-                std::io::stderr().flush()?;
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                std::thread::spawn(move || {
-                    let mut input = String::new();
-                    let result = std::io::stdin()
-                        .read_line(&mut input)
-                        .map(|_| input.trim().to_owned());
-                    let _ = tx.send(result);
-                });
-                Code::parse(&rx.await.context("code reader stopped")??)
             })
             .await?;
             anstream::println!(
@@ -280,6 +335,37 @@ async fn execute(command: Command, root: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_yes_after_a_disconnect_is_discarded() {
+        let make_request = || {
+            let (decision, answer) = tokio::sync::oneshot::channel();
+            let notice = EnrollmentNotice {
+                share: crate::model::ShareId::generate(),
+                peer: Peer {
+                    name: "Guest".into(),
+                    key: [1; 32],
+                    ssh_key: [2; 32],
+                },
+                decision,
+            };
+            (notice, answer)
+        };
+        let repo = Path::new("demo.git");
+        let mut input = ApprovalInput::Idle;
+        let (first, answer) = make_request();
+        input.request(first, repo);
+        drop(answer);
+        let (second, mut answer) = make_request();
+        input.request(second, repo);
+        input.answer("y\n", repo);
+        assert_eq!(
+            answer.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        input.answer("\n", repo);
+        assert!(!answer.try_recv().unwrap());
+    }
 
     #[test]
     fn suggests_a_valid_join_name_from_the_repository() {

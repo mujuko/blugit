@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use blugit::{
     endpoint::{Channel, Endpoint},
     platform::{Acceptor, Connection},
-    protocol::{self, Code},
+    protocol,
     server::{self, Host, Shutdown},
     ssh,
     storage::{Device, ShareStore},
@@ -38,7 +38,7 @@ async fn stopping_cancels_pending_registration_without_waiting_three_minutes() -
         host,
         share.clone(),
         Arc::new(move |n| {
-            let _ = notice_tx.send(n.code);
+            let _ = notice_tx.send(n.decision);
         }),
     ));
     let (connections, rx) = mpsc::channel(1);
@@ -49,13 +49,9 @@ async fn stopping_cancels_pending_registration_without_waiting_three_minutes() -
         .send(Box::new(a))
         .await
         .map_err(|_| anyhow::anyhow!("acceptor stopped"))?;
-    let client = tokio::spawn(async move {
-        protocol::enroll(Box::new(b), &guest, &endpoint, |_| {
-            std::future::pending::<Result<Code>>()
-        })
-        .await
-    });
-    tokio::time::timeout(Duration::from_secs(2), notices.recv())
+    let client =
+        tokio::spawn(async move { protocol::enroll(Box::new(b), &guest, &endpoint).await });
+    let _pending = tokio::time::timeout(Duration::from_secs(2), notices.recv())
         .await?
         .context("registration did not start")?;
     stop_tx.send(Shutdown::Drain)?;
@@ -86,12 +82,11 @@ async fn graceful_stop_allows_git_to_reach_ssh_close_and_completion() -> Result<
         share: share.id(),
         channel: Channel::try_from(7)?,
     };
-    let (code_tx, mut codes) = mpsc::unbounded_channel();
     let host = Arc::new(Host::new(
         host,
         share.clone(),
         Arc::new(move |n| {
-            let _ = code_tx.send(n.code);
+            let _ = n.decision.send(true);
         }),
     ));
     let (connections, rx) = mpsc::channel(2);
@@ -102,10 +97,7 @@ async fn graceful_stop_allows_git_to_reach_ssh_close_and_completion() -> Result<
         .send(Box::new(a))
         .await
         .map_err(|_| anyhow::anyhow!("acceptor stopped"))?;
-    protocol::enroll(Box::new(b), &guest, &endpoint, |_| async move {
-        codes.recv().await.context("no code")
-    })
-    .await?;
+    protocol::enroll(Box::new(b), &guest, &endpoint).await?;
     let (a, b) = tokio::io::duplex(65536);
     connections
         .send(Box::new(a))

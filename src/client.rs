@@ -2,12 +2,10 @@
 use crate::{
     endpoint::{Contact, Endpoint},
     model::Peer,
-    platform,
-    protocol::{self, Code},
+    platform, protocol,
     storage::{Alias, AliasStore, Device, TrustStore},
 };
 use anyhow::{Context, Result};
-use std::future::Future;
 
 pub async fn connect(name: &Alias) -> Result<crate::ssh::Session> {
     let device = Device::open(Device::default_root()?, None)?;
@@ -51,16 +49,12 @@ async fn connect_resolved(
     )
     .await
 }
-pub async fn enroll<F, Fut>(
+pub async fn enroll(
     device: &Device,
     contact: Contact,
     name: &Alias,
-    code: F,
-) -> Result<Peer>
-where
-    F: FnOnce(Peer) -> Fut,
-    Fut: Future<Output = Result<Code>>,
-{
+    waiting: impl FnOnce(&Peer),
+) -> Result<Peer> {
     let reservation = AliasStore::new(device.root().into()).reserve(name)?;
     if let Some(previous) = &reservation.previous {
         anyhow::ensure!(
@@ -76,7 +70,7 @@ where
         device,
         contact,
         reservation.previous.as_ref().map(|e| e.share),
-        code,
+        waiting,
     )
     .await?;
     reservation
@@ -126,8 +120,8 @@ mod tests {
             address: "11:22:33:44:55:66".parse()?,
             channel: Channel::try_from(7)?,
         };
-        let error = enroll(&device, contact, &name, |_| async {
-            anyhow::bail!("must fail before radio/code input")
+        let error = enroll(&device, contact, &name, |_| {
+            panic!("must fail before connecting")
         })
         .await
         .expect_err("host changed");

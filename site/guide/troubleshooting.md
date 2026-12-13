@@ -14,12 +14,13 @@
 - 2台のPCを近づけてみてください。
 - macOS では、初回や更新後に Bluetooth の利用許可を求められることがあります。許可しないと接続できません。
 - ホストが共有を再開した直後は、ゲストが接続口を探し直すため、最初の接続に時間がかかることがあります（[講座：共有を再開する](/guide/#restart)）。
+- 登録を断った直後や権限を取り消した直後に Bluetooth の接続エラーが出た場合は、少し待って同じ接続コードで再申請してください。
 
-### 確認番号を間違えた・期限が切れた
+### 承認を待っている・期限が切れた
 
-確認番号は、**1回限り**で、**180秒**で無効になります。
-間違えたり時間が過ぎたりしたときは、同じ `blugit join` をもう一度実行すれば、新しい番号で申請し直せます。
-新しい番号を出してもらうには、前回の申請から10秒以上あけてください。
+ホストは `Allow read/write access` と表示されたら相手を確認し、許可する場合は `y` を入力して Enter を押してください。
+180秒で申請は失効します。ゲストは同じ `blugit join` ですぐに再申請できます。
+前の申請が入力待ちのまま終了した場合、ホストは `Press Enter to show the new request` の表示に従って Enter で次の申請を表示してください。
 
 ### clone や push を断られる
 
@@ -50,13 +51,14 @@ blugit のメッセージは英語で表示されます。表示されたメッ�
 | `name … is already bound to another host; choose a different name` | その登録名は、別のホストの登録ですでに使っています。別の名前にしてください |
 | `name … is already bound to another repository; choose a different name` | その登録名は、別のリポジトリの登録ですでに使っています。別の名前にしてください |
 
-### 確認番号
+### 登録の承認
 
 | メッセージ | 意味と対処 |
 |---|---|
-| `code verification failed; request a new code` | 確認番号が違いました。`blugit join` からやり直してください |
-| `registration expired; request a new code` | 180秒を過ぎて、番号が無効になりました。`blugit join` からやり直してください |
-| `host refused the request` | ホストが申請を受け付けませんでした。ほかの申請を処理中か、前回の申請から10秒たっていません。少し待ってからやり直してください |
+| `host declined registration` | ホストが登録を拒否したか、入力できない状態です。ホストに確認してください |
+| `host approval expired` | 承認を待つ間に180秒が過ぎました。もう一度申請してください |
+| `another registration is pending` | ほかの申請が終わってから申請してください |
+| `host key changed` | 保存済みの鍵と異なります。接続を中止し、ホストに端末や設定の変更があったか確認してください |
 
 ### 共有・接続
 

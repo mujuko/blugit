@@ -1,7 +1,17 @@
 use crate::model::{Peer, ShareId};
 use serde::{Deserialize, Serialize};
 
-pub(super) const MAGIC: &[u8] = b"BLUGIT/2\n";
+pub(super) const MAGIC: &[u8] = b"BLUGIT/3\n";
+
+// Only sent inside the Noise channel, in this order for a new device.
+pub(super) const PENDING: &[u8] = b"waiting for host approval";
+pub(super) const DENIED: &[u8] = b"registration declined";
+pub(super) const EXPIRED: &[u8] = b"approval expired";
+pub(super) const APPROVED: &[u8] = b"approved";
+pub(super) const CONFIRM: &[u8] = b"register this device";
+pub(super) const ACCEPTED: &[u8] = b"registered";
+pub(super) const ACK: &[u8] = b"registration saved";
+pub(super) const DONE: &[u8] = b"registration complete";
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Operation {
@@ -29,7 +39,7 @@ pub(super) enum Response {
 }
 pub(super) fn transcript(request: &Request, reply: &Reply) -> anyhow::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(
-        "blugit/v2/enrollment",
+        "blugit/v3/enrollment",
         request,
         reply,
     ))?)

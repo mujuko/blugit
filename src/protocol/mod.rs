@@ -1,8 +1,5 @@
-//! One-time code enrollment binds device and SSH keys; Git connections use SSH.
-mod code;
-mod enrollment;
+//! First-use host approval binds device and SSH keys. Git sessions use pinned SSH.
 mod framing;
-mod gate;
 mod handshake;
 mod messages;
 mod record;
@@ -16,27 +13,30 @@ use crate::{
     storage::{Device, ShareStore, TrustStore},
 };
 use anyhow::{Context, Result, bail, ensure};
-pub use code::Code;
 use messages::{MAGIC, Operation, Reply, Request, Response};
 use rand::{Rng, rand_core::UnwrapErr, rngs::SysRng};
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
+    sync::{Semaphore, oneshot},
     time::timeout,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(180);
+
 pub struct EnrollmentNotice {
     pub share: ShareId,
     pub peer: Peer,
-    pub code: Code,
+    /// Only this connection may consume the answer. Dropping it means no.
+    pub decision: oneshot::Sender<bool>,
 }
 pub type Notify = Arc<dyn Fn(EnrollmentNotice) + Send + Sync>;
 
 pub struct Server {
     device: Device,
     share: ShareStore,
-    gate: gate::Gate,
+    slot: Semaphore,
     notify: Notify,
 }
 
@@ -45,24 +45,28 @@ impl Server {
         Self {
             device,
             share,
-            gate: gate::Gate::default(),
+            slot: Semaphore::new(1),
             notify,
         }
     }
-    pub async fn accept(&self, mut stream: Connection) -> Result<()> {
+    pub async fn accept(&self, mut stream: Connection) -> Result<Peer> {
         let request: Request = timeout(HANDSHAKE_TIMEOUT, async {
-            let mut magic = vec![0; MAGIC.len()];
+            let mut magic = [0; MAGIC.len()];
             stream.read_exact(&mut magic).await?;
-            ensure!(magic == MAGIC, "expected blugit v2 enrollment protocol");
+            ensure!(magic == MAGIC, "invalid registration protocol header");
             framing::receive_json(&mut stream).await
         })
         .await
-        .context("initial authentication request timed out")??;
+        .context("initial registration request timed out")??;
         request.peer.validate()?;
         if request.share.is_some_and(|id| id != self.share.id()) {
             reject(&mut stream, "share ID does not match the hosted repository").await?;
             bail!("wrong repository requested");
         }
+        let Ok(_slot) = self.slot.try_acquire() else {
+            reject(&mut stream, "another registration is pending").await?;
+            bail!("another registration is pending");
+        };
         let mut nonce = [0; 16];
         UnwrapErr(SysRng).fill_bytes(&mut nonce);
         let reply = Reply {
@@ -71,51 +75,81 @@ impl Server {
             nonce,
         };
         let transcript = messages::transcript(&request, &reply)?;
-        match request.operation {
-            Operation::Enroll => {
-                let _permit = match self.gate.admit() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        reject(&mut stream, &e.to_string()).await?;
-                        return Err(e);
-                    }
-                };
-                timeout(self.gate.lifetime, async {
-                    let code = Code::generate();
-                    (self.notify)(EnrollmentNotice {
-                        share: self.share.id(),
-                        peer: request.peer.clone(),
-                        code: code.clone(),
-                    });
-                    framing::send_json(&mut stream, &Response::Ready { reply }).await?;
-                    let mut secure = enrollment::exchange(
-                        stream,
-                        &self.device,
-                        &request.peer,
-                        &transcript,
-                        code,
-                        false,
-                    )
-                    .await
-                    .context("one-time code verification failed")?;
-                    ensure!(
-                        framing::receive(&mut secure).await? == enrollment::CONFIRM,
-                        "missing registration confirmation"
-                    );
-                    self.share.grant(&request.peer)?;
-                    framing::send(&mut secure, enrollment::ACCEPTED).await?;
-                    ensure!(
-                        framing::receive(&mut secure).await? == enrollment::ACK,
-                        "device registered, but registration acknowledgement missing"
-                    );
-                    framing::send(&mut secure, enrollment::DONE).await?;
-                    Ok(())
-                })
-                .await
-                .context("registration expired; request a new code")?
+        let peer = request.peer;
+        let mut secure = timeout(HANDSHAKE_TIMEOUT, async {
+            framing::send_json(&mut stream, &Response::Ready { reply }).await?;
+            handshake::exchange(stream, &self.device, &peer, &transcript, false).await
+        })
+        .await
+        .context("registration handshake timed out")??;
+
+        // Only prompt after the peer has proved possession of its device key.
+        let known = self.share.member(&peer.key)?;
+        if let Some(member) = &known {
+            if member.ssh_key != peer.ssh_key {
+                send_status(&mut secure, messages::DENIED).await?;
+                bail!("registered device SSH key changed");
+            }
+        } else {
+            self.approve(&mut secure, &peer).await?;
+        }
+        timeout(HANDSHAKE_TIMEOUT, async {
+            framing::send(&mut secure, messages::APPROVED).await?;
+            ensure!(
+                framing::receive(&mut secure).await? == messages::CONFIRM,
+                "missing registration confirmation"
+            );
+            if known.is_some() {
+                // Never re-grant access revoked during a repeat join.
+                ensure!(
+                    self.share.member(&peer.key)? == known,
+                    "device access changed during registration"
+                );
+            } else {
+                self.share.grant(&peer)?;
+            }
+            framing::send(&mut secure, messages::ACCEPTED).await?;
+            ensure!(
+                framing::receive(&mut secure).await? == messages::ACK,
+                "device registered, but registration acknowledgement missing"
+            );
+            framing::send(&mut secure, messages::DONE).await?;
+            Ok(peer)
+        })
+        .await
+        .context("registration completion timed out")?
+    }
+
+    async fn approve(&self, secure: &mut Connection, peer: &Peer) -> Result<()> {
+        send_status(secure, messages::PENDING).await?;
+        let (decision, answer) = oneshot::channel();
+        (self.notify)(EnrollmentNotice {
+            share: self.share.id(),
+            peer: peer.clone(),
+            decision,
+        });
+        // There is no valid guest message until we have sent APPROVED.
+        let result = tokio::select! {
+            biased;
+            _ = secure.read_u8() => bail!("registration cancelled while awaiting approval"),
+            result = timeout(APPROVAL_TIMEOUT, answer) => result,
+        };
+        match result {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false) | Err(_)) => {
+                send_status(secure, messages::DENIED).await?;
+                bail!("registration declined");
+            }
+            Err(_) => {
+                send_status(secure, messages::EXPIRED).await?;
+                bail!("registration approval expired");
             }
         }
     }
+}
+
+async fn send_status(stream: &mut Connection, status: &[u8]) -> Result<()> {
+    timeout(HANDSHAKE_TIMEOUT, framing::send(stream, status)).await?
 }
 
 async fn request(stream: &mut Connection, request: &Request) -> Result<()> {
@@ -149,40 +183,26 @@ async fn reject(stream: &mut Connection, reason: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn enroll<F, Fut>(
-    stream: Connection,
-    device: &Device,
-    endpoint: &Endpoint,
-    get_code: F,
-) -> Result<Peer>
-where
-    F: FnOnce(Peer) -> Fut,
-    Fut: Future<Output = Result<Code>>,
-{
+pub async fn enroll(stream: Connection, device: &Device, endpoint: &Endpoint) -> Result<Peer> {
     Ok(enroll_at(
         stream,
         device,
         endpoint.contact(),
         Some(endpoint.share),
-        get_code,
+        |_| {},
     )
     .await?
     .1)
 }
 
-/// Discover the hosted repository through a code-authenticated exchange.
-/// An existing local name supplies expected_share to preserve its repository binding.
-pub async fn enroll_at<F, Fut>(
+/// Discover the share and pin its host only after the host accepts this device.
+pub async fn enroll_at(
     mut stream: Connection,
     device: &Device,
     contact: Contact,
     expected_share: Option<ShareId>,
-    get_code: F,
-) -> Result<(Endpoint, Peer)>
-where
-    F: FnOnce(Peer) -> Fut,
-    Fut: Future<Output = Result<Code>>,
-{
+    waiting: impl FnOnce(&Peer),
+) -> Result<(Endpoint, Peer)> {
     let request_ = Request {
         operation: Operation::Enroll,
         share: expected_share,
@@ -192,31 +212,52 @@ where
         request(&mut stream, &request_).await?;
         reply(&mut stream, expected_share).await
     })
-    .await??;
+    .await
+    .context("registration request timed out")??;
     let transcript = messages::transcript(&request_, &reply)?;
     let endpoint = Endpoint {
         address: contact.address,
         channel: contact.channel,
         share: reply.share,
     };
-    timeout(Duration::from_secs(180), async {
-        let code = get_code(reply.host.clone()).await?;
-        let mut secure = enrollment::exchange(stream, device, &reply.host, &transcript, code, true)
-            .await
-            .context("code verification failed; request a new code")?;
-        framing::send(&mut secure, enrollment::CONFIRM).await?;
+    let trust = TrustStore::new(device.root().into());
+    trust.check_keys(&endpoint, &reply.host)?;
+    let mut secure = timeout(
+        HANDSHAKE_TIMEOUT,
+        handshake::exchange(stream, device, &reply.host, &transcript, true),
+    )
+    .await
+    .context("registration handshake timed out")??;
+    let mut status = timeout(HANDSHAKE_TIMEOUT, framing::receive(&mut secure)).await??;
+    if status == messages::PENDING {
+        waiting(&reply.host);
+        status = timeout(
+            APPROVAL_TIMEOUT + HANDSHAKE_TIMEOUT,
+            framing::receive(&mut secure),
+        )
+        .await
+        .context("waiting for host approval timed out")??;
+    }
+    match status.as_slice() {
+        messages::APPROVED => (),
+        messages::DENIED => bail!("host declined registration"),
+        messages::EXPIRED => bail!("host approval expired; run blugit join again"),
+        _ => bail!("unexpected registration response"),
+    }
+    timeout(HANDSHAKE_TIMEOUT, async {
+        framing::send(&mut secure, messages::CONFIRM).await?;
         ensure!(
-            framing::receive(&mut secure).await? == enrollment::ACCEPTED,
+            framing::receive(&mut secure).await? == messages::ACCEPTED,
             "registration was not accepted"
         );
-        TrustStore::new(device.root().into()).pin(&endpoint, &reply.host)?;
-        framing::send(&mut secure, enrollment::ACK).await?;
+        trust.pin(&endpoint, &reply.host)?;
+        framing::send(&mut secure, messages::ACK).await?;
         ensure!(
-            framing::receive(&mut secure).await? == enrollment::DONE,
+            framing::receive(&mut secure).await? == messages::DONE,
             "registration saved locally, but completion was not acknowledged"
         );
         Ok((endpoint, reply.host))
     })
     .await
-    .context("registration expired")?
+    .context("registration completion timed out")?
 }

@@ -47,10 +47,12 @@ impl Host {
         if ssh {
             crate::ssh::serve(Box::new(stream), &self.device, self.share.clone(), shutdown).await?;
         } else {
-            tokio::select! {
+            let peer = tokio::select! {
+                biased;
                 _=shutdown.changed()=>return Ok(()),
                 result=self.auth.accept(Box::new(stream))=>result?,
-            }
+            };
+            eprintln!("Registered {:?} [{}].", peer.name, peer.short_id());
         }
         Ok(())
     }

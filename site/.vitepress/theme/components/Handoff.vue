@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * Something one person passes to the other between two screens:
- * <Handoff from="host" to="guest">6桁の番号を口頭で伝える</Handoff>
+ * <Handoff from="host" to="guest">接続コードを伝える</Handoff>
  */
 import Role from './Role.vue'
 

@@ -1,4 +1,4 @@
-use super::atomic;
+use super::{FileLock, atomic};
 use crate::{endpoint::Endpoint, model::Peer};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -37,8 +37,20 @@ impl TrustStore {
         record.host.validate()?;
         Ok(Some(record.host))
     }
+    pub(crate) fn check_keys(&self, e: &Endpoint, host: &Peer) -> Result<()> {
+        if let Some(known) = self.host(e)? {
+            ensure!(
+                known.key == host.key && known.ssh_key == host.ssh_key,
+                "host key changed; registration unchanged"
+            );
+        }
+        Ok(())
+    }
     pub(crate) fn pin(&self, e: &Endpoint, host: &Peer) -> Result<()> {
         host.validate()?;
+        // Different aliases may concurrently enroll the same host and share.
+        let _lock = FileLock::acquire(&self.path(e).with_extension("lock"), true)?;
+        self.check_keys(e, host)?;
         atomic::write(
             &self.path(e),
             &Record {

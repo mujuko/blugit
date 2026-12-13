@@ -7,13 +7,11 @@ pub(super) async fn exchange(
     device: &Device,
     peer: &Peer,
     transcript: &[u8],
-    psk: &[u8; 32],
     initiator: bool,
 ) -> Result<Connection> {
-    let builder = snow::Builder::new("Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s".parse()?)
+    let builder = snow::Builder::new("Noise_XX_25519_ChaChaPoly_BLAKE2s".parse()?)
         .local_private_key(device.secret())?
-        .prologue(transcript)?
-        .psk(3, psk)?;
+        .prologue(transcript)?;
     let mut noise = if initiator {
         builder.build_initiator()?
     } else {
