@@ -102,14 +102,14 @@ git-remote-blugit --version
 <TerminalScreen
   command="blugit --version"
   :lines="[
-    ['blugit 1.0.2', 'バージョン番号は、そのときの最新版になります'],
+    ['blugit 1.0.3', 'バージョン番号は、そのときの最新版になります'],
   ]"
 />
 
 <TerminalScreen
   command="git-remote-blugit --version"
   :lines="[
-    ['git-remote-blugit 1.0.2', '上と同じバージョンなら完了です'],
+    ['git-remote-blugit 1.0.3', '上と同じバージョンなら完了です'],
   ]"
 />
 
