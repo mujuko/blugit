@@ -364,6 +364,6 @@ macOSではネイティブのBluetooth処理を専用の小さな実行ファイ
 
 - [Russh（SSH実装）](https://docs.rs/russh/0.65.1/russh/)、[SSH connection protocol（RFC 4254）](https://www.rfc-editor.org/rfc/rfc4254)
 - [Git Remote Helper](https://git-scm.com/docs/gitremote-helpers)
-- [Snow / Noise](https://docs.rs/snow/0.10.0/snow/)、[Noise specification](https://noiseprotocol.org/noise.html)
+- [Snow / Noise](https://docs.rs/snow/0.10.3/snow/)、[Noise specification](https://noiseprotocol.org/noise.html)
 - [fs2のプロセス間ロック](https://docs.rs/fs2/0.4.3/fs2/trait.FileExt.html)
 - [x25519-dalekの静的鍵](https://docs.rs/x25519-dalek/3.0.0/x25519_dalek/struct.StaticSecret.html)
