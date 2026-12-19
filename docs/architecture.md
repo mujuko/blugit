@@ -395,10 +395,10 @@ bareリポジトリには、既存の権限を保ったまま `.blugit-share.jso
 |---|---|
 | `cli` / `helper` | ユーザーの操作、Git Remote Helperの入出力 |
 | `model` / `endpoint` / `connection_code` | 端末・共有ID・接続先の型、12文字コードの符号化と入力検証 |
-| `storage` | 端末鍵、ホスト登録、ローカル名、共有情報、権限の保存 |
+| `storage` | 端末鍵、ホスト登録、ローカル名、共有情報、権限、接続の手がかりの保存。同じホストへの操作の順番待ち |
 | `client` / `resolver` / `protocol` | 認証によるチャネル再解決、ホスト承認による初回登録、端末鍵とSSH公開鍵の交換 |
 | `ssh` | SSHホスト鍵照合、公開鍵認証、Git execの許可、SSH接続の終了と取消 |
-| `server` | 接続の受付、上限管理、停止時の待機と中断 |
+| `server` | 接続の受付、上限管理、Bluetoothが使えなくなったときの受付の再開、停止時の待機と中断 |
 | `git` | 許可コマンドの検証、Git子プロセス、SSHチャネルとの入出力・終了状態の中継 |
 | `platform` / `native/macos.m` | Windows Winsock、macOS IOBluetooth、Linux BlueZによるバイト転送 |
 

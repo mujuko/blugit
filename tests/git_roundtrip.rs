@@ -766,6 +766,63 @@ fn hosts_that_never_advertise_are_dialed_without_asking_for_their_channel() {
     assert_eq!(channel(&h), 7);
 }
 
+/// Git may start a second helper within one command, for example to follow tags.
+/// It must never wait for the connection of its own command.
+#[test]
+fn one_git_command_never_waits_for_itself() {
+    let h = Harness::new();
+    h.join();
+    h.ok(&h.root, &["clone", "blugit://demo", "author"]);
+    let author = h.root.join("author");
+    h.ok(&author, &["checkout", "-b", "main"]);
+    let commit = |name: &str| {
+        fs::write(author.join(name), name).unwrap();
+        h.ok(&author, &["add", "."]);
+        h.ok(&author, &["commit", "-m", name]);
+    };
+    for name in ["one", "two", "three"] {
+        commit(name);
+    }
+    h.ok(&author, &["push", "origin", "HEAD"]);
+    h.ok(&h.root, &["clone", "blugit://demo", "reader"]);
+    h.ok(
+        &h.root,
+        &["clone", "--depth", "1", "blugit://demo", "shallow"],
+    );
+    let is_shallow = || {
+        let args = ["rev-parse", "--is-shallow-repository"];
+        h.ok(&h.root.join("shallow"), &args).starts_with(b"true")
+    };
+    assert!(is_shallow());
+    // Tags on known commits, then on commits that are still to be fetched.
+    h.ok(&author, &["tag", "known-light", "HEAD~1"]);
+    h.ok(&author, &["tag", "-a", "known-full", "-m", "x", "HEAD~1"]);
+    commit("four");
+    h.ok(&author, &["tag", "new-light"]);
+    h.ok(&author, &["tag", "-a", "new-full", "-m", "x"]);
+    commit("five");
+    h.ok(&author, &["push", "--tags", "origin", "HEAD"]);
+    let quietly = |directory: &str, args: &[&str]| {
+        let args: Vec<_> = args.iter().map(OsStr::new).collect();
+        let output = h.git(&h.root.join(directory), &args);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: {errors}");
+        assert!(
+            !errors.contains("waiting for another"),
+            "{args:?}: {errors}"
+        );
+    };
+    quietly("reader", &["fetch"]);
+    let tags = h.ok(&h.root.join("reader"), &["tag"]);
+    assert_eq!(String::from_utf8_lossy(&tags).lines().count(), 4);
+    quietly("shallow", &["fetch", "--deepen", "1"]);
+    assert!(is_shallow());
+    quietly("shallow", &["pull", "--unshallow"]);
+    assert!(!is_shallow());
+    quietly("shallow", &["fetch", "--shallow-since", "2001-01-01"]);
+    quietly("reader", &["fetch", "--prune", "--tags", "--force"]);
+}
+
 #[test]
 fn operations_with_one_host_take_turns_instead_of_failing() {
     let h = Harness::new();
