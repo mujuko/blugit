@@ -214,7 +214,11 @@ impl Reservation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{endpoint::Channel, model::ShareId};
+    use crate::{
+        endpoint::Channel,
+        model::ShareId,
+        test_support::{endpoint, peer},
+    };
     #[test]
     fn names_are_safe_and_urls_are_unambiguous() -> Result<()> {
         assert_eq!(
@@ -244,11 +248,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = AliasStore::new(dir.path().into());
         let name = "Demo".parse()?;
-        let mut endpoint = Endpoint {
-            address: "AA:BB:CC:DD:EE:FF".parse()?,
-            channel: Channel::try_from(7)?,
-            share: ShareId::generate(),
-        };
+        let mut endpoint = endpoint(ShareId::generate());
         let reservation = store.reserve(&name)?;
         assert!(store.reserve(&name).is_err());
         assert!(store.resolve(&name)?.is_none());
@@ -279,12 +279,8 @@ mod tests {
             ["demo".parse()?, "second".parse()?, "broken".parse()?];
         assert!(store.forget(&demo).is_err());
         assert!(!dir.path().join("aliases").exists());
-        let endpoint = Endpoint {
-            address: "AA:BB:CC:DD:EE:FF".parse()?,
-            channel: Channel::try_from(7)?,
-            share: ShareId::generate(),
-        };
-        let mut host = crate::test_support::peer("Host", 1);
+        let endpoint = endpoint(ShareId::generate());
+        let mut host = peer("Host", 1);
         trust.pin(&endpoint, &host)?;
         store.reserve(&demo)?.save(&endpoint)?;
         // The same repository reached on another channel still shares one host key.
@@ -299,11 +295,7 @@ mod tests {
         );
         assert_eq!(names.damaged[0].0, broken);
         host.id = [9; 32].into();
-        let error = trust.check_keys(&endpoint, &host).unwrap_err().to_string();
-        assert!(
-            error.contains("blugit forget demo, blugit forget second"),
-            "{error}"
-        );
+        assert!(trust.check_keys(&endpoint, &host).is_err());
         let reservation = store.reserve(&demo)?;
         assert!(store.forget(&demo).is_err(), "name is being registered");
         drop(reservation);
@@ -325,11 +317,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = AliasStore::new(dir.path().into());
         let name = "demo".parse()?;
-        let endpoint = Endpoint {
-            address: "AA:BB:CC:DD:EE:FF".parse()?,
-            channel: Channel::try_from(7)?,
-            share: ShareId::generate(),
-        };
+        let endpoint = endpoint(ShareId::generate());
         atomic::write(
             &store.path(&name),
             &Record {
@@ -347,11 +335,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = AliasStore::new(dir.path().into());
         let name = "demo".parse()?;
-        let original = Endpoint {
-            address: "AA:BB:CC:DD:EE:FF".parse()?,
-            channel: Channel::try_from(7)?,
-            share: ShareId::generate(),
-        };
+        let original = endpoint(ShareId::generate());
         store.reserve(&name)?.save(&original)?;
         let mut discovered = original.clone();
         discovered.channel = Channel::try_from(12)?;

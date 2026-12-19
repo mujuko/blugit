@@ -3,9 +3,9 @@ use crate::{
     endpoint::{Address, Contact, Endpoint},
     model::Peer,
     platform, protocol,
-    storage::{Alias, AliasStore, Device, Hints, TrustStore, Turn},
+    storage::{Alias, AliasStore, Device, Hints, HostKeyChanged, TrustStore, Turn},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use std::{future::Future, time::Duration};
 
 const RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -100,13 +100,34 @@ async fn connect_resolved(
     }
     Ok((session, resolved))
 }
+/// Name the commands that help when saved registrations prevent a new one.
+fn suggest_remedy(error: anyhow::Error, name: &Alias, aliases: &AliasStore) -> anyhow::Error {
+    if error.downcast_ref() == Some(&protocol::Refusal::WrongShare) {
+        return error.context(format!(
+            "name {name} is registered to another repository of this host; choose a different name, or run blugit forget {name} to reuse it"
+        ));
+    }
+    let Some(changed) = error.downcast_ref::<HostKeyChanged>() else {
+        return error;
+    };
+    // The pinned keys are forgotten together with the last name that needs them.
+    let names = aliases.names_for(&changed.endpoint).unwrap_or_default();
+    let remedy = if names.is_empty() {
+        format!("delete {}", changed.record.display())
+    } else {
+        let commands = names.iter().map(|name| format!("blugit forget {name}"));
+        format!("run {}", commands.collect::<Vec<_>>().join(", "))
+    };
+    anyhow!("{changed}. Ask the host in person; only if it was reset, {remedy} and join again")
+}
 pub async fn enroll(
     device: &Device,
     contact: Contact,
     name: &Alias,
     waiting: impl FnOnce(&Peer),
 ) -> Result<Peer> {
-    let reservation = AliasStore::new(device.root().into()).reserve(name)?;
+    let aliases = AliasStore::new(device.root().into());
+    let reservation = aliases.reserve(name)?;
     if let Some(previous) = &reservation.previous {
         anyhow::ensure!(
             previous.address == contact.address,
@@ -127,14 +148,7 @@ pub async fn enroll(
         waiting,
     )
     .await
-    .map_err(|error| {
-        if error.downcast_ref() == Some(&protocol::Refusal::WrongShare) {
-            return error.context(format!(
-                "name {name} is registered to another repository of this host; choose a different name, or run blugit forget {name} to reuse it"
-            ));
-        }
-        error
-    })?;
+    .map_err(|error| suggest_remedy(error, name, &aliases))?;
     reservation
         .save(&endpoint)
         .context("device registered, but saving the local name failed; run join again")?;
@@ -144,16 +158,16 @@ pub async fn enroll(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{endpoint::Channel, model::ShareId};
+    use crate::{
+        endpoint::Channel,
+        model::ShareId,
+        test_support::{endpoint, peer},
+    };
     #[tokio::test]
     async fn unknown_repository_is_rejected_before_accessing_a_radio() -> Result<()> {
         let d = tempfile::tempdir()?;
         let device = Device::open(d.path().into(), None)?;
-        let endpoint = Endpoint {
-            address: "AA:BB:CC:DD:EE:FF".parse()?,
-            share: ShareId::generate(),
-            channel: Channel::try_from(7)?,
-        };
+        let endpoint = endpoint(ShareId::generate());
         let name = "unregistered".parse()?;
         AliasStore::new(device.root().into())
             .reserve(&name)?
@@ -197,16 +211,32 @@ mod tests {
         assert_eq!(dials, 1);
         assert!(format!("{error:#}").contains("turn it on"));
     }
+    #[test]
+    fn a_changed_host_key_is_recovered_by_forgetting_every_name_that_relies_on_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let endpoint = endpoint(ShareId::generate());
+        let trust = TrustStore::new(dir.path().into());
+        trust.pin(&endpoint, &peer("Host", 1))?;
+        let aliases = AliasStore::new(dir.path().into());
+        let demo = "demo".parse()?;
+        let remedy = || {
+            let error = trust.check_keys(&endpoint, &peer("Host", 2)).unwrap_err();
+            suggest_remedy(error, &demo, &aliases).to_string()
+        };
+        assert!(remedy().contains("only if it was reset, delete "));
+        for name in ["demo", "second"] {
+            aliases.reserve(&name.parse()?)?.save(&endpoint)?;
+        }
+        let commands = "run blugit forget demo, blugit forget second and join again";
+        assert!(remedy().contains(commands), "{}", remedy());
+        Ok(())
+    }
     #[tokio::test]
     async fn existing_name_cannot_be_enrolled_on_a_different_host() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let device = Device::open(dir.path().into(), None)?;
         let name = "demo".parse()?;
-        let endpoint = Endpoint {
-            address: "AA:BB:CC:DD:EE:FF".parse()?,
-            share: ShareId::generate(),
-            channel: Channel::try_from(7)?,
-        };
+        let endpoint = endpoint(ShareId::generate());
         let store = AliasStore::new(device.root().into());
         store.reserve(&name)?.save(&endpoint)?;
         let contact = Contact {

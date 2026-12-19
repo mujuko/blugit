@@ -12,5 +12,5 @@ pub(crate) use atomic::FileLock;
 pub use device::Device;
 pub(crate) use hints::Hints;
 pub use share::ShareStore;
-pub use trust::TrustStore;
+pub use trust::{HostKeyChanged, TrustStore};
 pub(crate) use turn::Turn;

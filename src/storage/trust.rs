@@ -1,8 +1,8 @@
-use super::{AliasStore, FileLock, atomic};
+use super::{FileLock, atomic};
 use crate::{endpoint::Endpoint, model::Peer};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Error, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::{fmt, fs, path::PathBuf};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -11,6 +11,19 @@ struct Record {
     endpoint: Endpoint,
     host: Peer,
 }
+/// A host no longer has the keys that were pinned when this device registered.
+#[derive(Debug)]
+pub struct HostKeyChanged {
+    pub endpoint: Endpoint,
+    /// Where the pinned keys are stored.
+    pub record: PathBuf,
+}
+impl fmt::Display for HostKeyChanged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("host key changed; registration unchanged")
+    }
+}
+
 #[derive(Clone)]
 pub struct TrustStore {
     root: PathBuf,
@@ -44,21 +57,10 @@ impl TrustStore {
         if known.id == host.id && known.ssh_key == host.ssh_key {
             return Ok(());
         }
-        let names = AliasStore::new(self.root.clone())
-            .names_for(e)
-            .unwrap_or_default();
-        let remedy = if names.is_empty() {
-            format!("delete {}", self.path(e).display())
-        } else {
-            let commands: Vec<_> = names
-                .iter()
-                .map(|name| format!("blugit forget {name}"))
-                .collect();
-            format!("run {}", commands.join(", "))
-        };
-        bail!(
-            "host key changed; registration unchanged. Ask the host in person; only if it was reset, {remedy} and join again"
-        )
+        Err(Error::msg(HostKeyChanged {
+            endpoint: e.clone(),
+            record: self.path(e),
+        }))
     }
     pub(crate) fn remove(&self, e: &Endpoint) -> Result<()> {
         let path = self.path(e);
@@ -89,17 +91,16 @@ impl TrustStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{endpoint::Channel, model::ShareId};
+    use crate::{
+        model::ShareId,
+        test_support::{endpoint, peer},
+    };
     #[test]
     fn host_trust_is_scoped_to_address_and_share() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = TrustStore::new(dir.path().into());
-        let e = Endpoint {
-            address: "AA:BB:CC:DD:EE:FF".parse()?,
-            share: ShareId::generate(),
-            channel: Channel::try_from(7)?,
-        };
-        let peer = crate::test_support::peer("Host", 1);
+        let e = endpoint(ShareId::generate());
+        let peer = peer("Host", 1);
         store.pin(&e, &peer)?;
         assert_eq!(store.host(&e)?, Some(peer));
         let mut different = e;
