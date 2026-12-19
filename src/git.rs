@@ -20,6 +20,26 @@ fn git_command() -> Command {
     command
 }
 
+/// The only environment variable a guest may set, and its only accepted value.
+pub(crate) const PROTOCOL_V2: (&str, &str) = ("GIT_PROTOCOL", "version=2");
+
+/// Git tells its own SSH transport which protocol to request, but not a remote
+/// helper. Follow the same setting; the version in use since Git 2.26 is 2.
+pub(crate) async fn wants_protocol_v2() -> bool {
+    // Keep GIT_*: they select the repository and carry `git -c` settings. Git is
+    // talking to this process through stdin, so the child must not touch it.
+    let setting = Command::new("git")
+        .args(["config", "--get", "protocol.version"])
+        .stdin(Stdio::null())
+        .output()
+        .await;
+    setting.is_ok_and(|setting| match setting.status.code() {
+        Some(0) => setting.stdout.trim_ascii() == b"2",
+        Some(1) => true, // not set
+        _ => false,
+    })
+}
+
 pub async fn validate_repository(path: &Path) -> Result<PathBuf> {
     let path = dunce::canonicalize(path).with_context(|| {
         format!(
@@ -61,8 +81,11 @@ pub(crate) fn parse_exec(command: &[u8], share: ShareId) -> Option<&'static str>
     None
 }
 
-pub(crate) fn spawn(service: &str, repository: &Path) -> Result<Child> {
+pub(crate) fn spawn(service: &str, repository: &Path, protocol_v2: bool) -> Result<Child> {
     let mut command = git_command();
+    if protocol_v2 {
+        command.env(PROTOCOL_V2.0, PROTOCOL_V2.1);
+    }
     // Ctrl+C belongs to the host's drain/abort policy. Letting the terminal
     // broadcast it to Git (and its hooks) would interrupt an authorized transfer.
     #[cfg(windows)]

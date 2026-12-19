@@ -107,7 +107,7 @@ async fn graceful_stop_allows_git_to_reach_ssh_close_and_completion() -> Result<
         .await
         .map_err(|_| anyhow::anyhow!("acceptor stopped"))?;
     let client = ssh::connect(Box::new(b), &guest, &endpoint).await?;
-    let mut channel = client.exec("git-upload-pack").await?;
+    let mut channel = client.exec("git-upload-pack", false).await?;
     stop_tx.send(Shutdown::Drain)?;
     tokio::task::yield_now().await;
     assert!(!running.is_finished(), "stop aborted a running Git session");

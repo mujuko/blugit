@@ -32,6 +32,15 @@
 
 ホストが正しいリポジトリを共有しているか確かめて、それでもだめなら、もう一度 `blugit join` で登録してください。
 
+### 最初の push で `src refspec main does not match any` と表示される
+
+`main` という名前のブランチが、このPCの作業フォルダにまだありません。
+
+- まだ一度も commit していなければ、先に commit してください。
+- commit したのに出る場合は、ブランチ名が `master` などになっています。`git branch -M main` で名前を変えてから、もう一度 push してください。
+
+空のリポジトリを clone したときは、ホストと同じブランチ名で始まります。ホストかゲストの blugit が 1.0.3 以前の場合や、Git が古い場合は、このPCの Git の設定で決まります。
+
 ### 登録名が見つからない
 
 `git clone blugit://demo` で `name demo is not registered on this device` と表示されたときは、登録名の打ち間違いか、このPCでまだ `blugit join` していないかのどちらかです。

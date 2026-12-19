@@ -223,13 +223,23 @@ impl Session {
         self.advertises.get().copied()
     }
     /// The virtual path is the registered share ID, never a filesystem path.
-    pub async fn exec(&self, service: &str) -> Result<Channel<russh::client::Msg>> {
+    pub async fn exec(
+        &self,
+        service: &str,
+        protocol_v2: bool,
+    ) -> Result<Channel<russh::client::Msg>> {
         ensure!(
             matches!(service, "git-upload-pack" | "git-receive-pack"),
             "unsupported Git service"
         );
         tokio::time::timeout(SETUP_TIMEOUT, async {
             let mut channel = self.handle.channel_open_session().await?;
+            if protocol_v2 {
+                // Like OpenSSH, ask without waiting. Hosts that do not know this
+                // variable ignore it and Git falls back to the original protocol.
+                let (name, value) = git::PROTOCOL_V2;
+                channel.set_env(false, name, value).await?;
+            }
             channel
                 .exec(true, format!("{service} '{}'", self.share))
                 .await?;
@@ -343,6 +353,7 @@ struct Server {
     peer: Option<Peer>,
     channel: Option<Channel<russh::server::Msg>>,
     opened: bool,
+    protocol_v2: bool,
     active: Arc<AtomicBool>,
     done: Option<oneshot::Sender<Result<()>>>,
     job: Option<tokio::task::JoinHandle<()>>,
@@ -405,11 +416,18 @@ impl russh::server::Handler for Server {
     async fn env_request(
         &mut self,
         id: ChannelId,
-        _: &str,
-        _: &str,
+        name: &str,
+        value: &str,
         session: &mut russh::server::Session,
     ) -> Result<()> {
-        session.channel_failure(id)?;
+        // Nothing the guest sends reaches Git's environment, only our own constant.
+        if (name, value) == git::PROTOCOL_V2 && self.channel.as_ref().is_some_and(|c| c.id() == id)
+        {
+            self.protocol_v2 = true;
+            session.channel_success(id)?;
+        } else {
+            session.channel_failure(id)?;
+        }
         Ok(())
     }
     async fn pty_request(
@@ -496,7 +514,7 @@ impl russh::server::Handler for Server {
             return Ok(());
         }
         let service = service.unwrap();
-        let child = match git::spawn(service, self.share.repository()) {
+        let child = match git::spawn(service, self.share.repository(), self.protocol_v2) {
             Ok(child) => child,
             Err(error) => {
                 eprintln!("Cannot start Git: {error:#}");
@@ -561,6 +579,7 @@ pub async fn serve(
         peer: None,
         channel: None,
         opened: false,
+        protocol_v2: false,
         active: active.clone(),
         done: Some(done),
         job: None,

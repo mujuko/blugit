@@ -766,6 +766,39 @@ fn hosts_that_never_advertise_are_dialed_without_asking_for_their_channel() {
     assert_eq!(channel(&h), 7);
 }
 
+#[test]
+fn an_empty_clone_starts_on_the_branch_chosen_by_the_host() {
+    let h = Harness::new();
+    // No default of the guest's own Git can produce this name.
+    h.ok(&h.repository, &["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+    h.join();
+    let branch = |directory: &str| {
+        let name = h.ok(
+            &h.root.join(directory),
+            &["symbolic-ref", "--short", "HEAD"],
+        );
+        String::from_utf8(name).unwrap().trim().to_owned()
+    };
+    h.ok(&h.root, &["clone", "blugit://demo", "first"]);
+    assert_eq!(branch("first"), "trunk");
+    let first = h.root.join("first");
+    h.ok(&first, &["commit", "--allow-empty", "-m", "first"]);
+    h.ok(&first, &["push", "-u", "origin", "trunk"]);
+    // The original protocol stays available, and cannot carry the name.
+    let original = ["-c", "protocol.version=0"];
+    h.ok(&h.repository, &["symbolic-ref", "HEAD", "refs/heads/other"]);
+    for (options, directory, expected) in [(&[][..], "new", true), (&original[..], "old", false)] {
+        h.ok(
+            &h.root,
+            &[options, &["clone", "blugit://demo", directory]].concat(),
+        );
+        assert_eq!(branch(directory) == "other", expected, "{directory}");
+        let work = h.root.join(directory);
+        h.ok(&work, &[options, &["fetch"]].concat());
+        h.ok(&work, &["rev-parse", "--verify", "origin/trunk"]);
+    }
+}
+
 /// Git may start a second helper within one command, for example to follow tags.
 /// It must never wait for the connection of its own command.
 #[test]
@@ -774,7 +807,6 @@ fn one_git_command_never_waits_for_itself() {
     h.join();
     h.ok(&h.root, &["clone", "blugit://demo", "author"]);
     let author = h.root.join("author");
-    h.ok(&author, &["checkout", "-b", "main"]);
     let commit = |name: &str| {
         fs::write(author.join(name), name).unwrap();
         h.ok(&author, &["add", "."]);

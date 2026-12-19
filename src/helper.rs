@@ -50,8 +50,13 @@ pub async fn run() -> Result<u8> {
 }
 
 async fn transfer(name: &Alias, service: &str) -> Result<u8> {
-    let session = crate::client::connect(name).await?;
-    let channel = session.exec(service).await?;
+    let protocol_v2 = async {
+        // Git has no version 2 for push and does not request it there either.
+        service == "git-upload-pack" && crate::git::wants_protocol_v2().await
+    };
+    let (session, protocol_v2) = tokio::join!(crate::client::connect(name), protocol_v2);
+    let session = session?;
+    let channel = session.exec(service, protocol_v2).await?;
     std::io::stdout().write_all(b"\n")?;
     std::io::stdout().flush()?;
     let (mut reader, writer) = channel.split();
