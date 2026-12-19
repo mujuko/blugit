@@ -7,7 +7,7 @@ use std::{
     io,
     mem::{size_of, zeroed},
     ptr,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::{
     Win32::{Devices::Bluetooth::*, Foundation::CloseHandle},
@@ -15,6 +15,9 @@ use windows_sys::{
 };
 // ws2bth.h defines this macro as ULONG(-1); windows-sys omits the macro.
 const BT_PORT_ANY: u32 = u32::MAX;
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+// A pending accept is not documented to fail when the radio is switched off.
+const RADIO_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 fn address(address: Address, channel: u32) -> SockAddr {
     let raw = SOCKADDR_BTH {
         addressFamily: AF_BTH,
@@ -107,6 +110,7 @@ pub struct Listener {
     pub address: Address,
     pub channel: u8,
     socket: Socket,
+    radio_checked: Instant,
 }
 fn bound_channel(requested: Option<Channel>, bound: &SockAddr) -> Result<Channel> {
     ensure!(
@@ -148,18 +152,30 @@ pub async fn listen(channel: Option<Channel>) -> Result<Listener> {
         address: local,
         channel: channel.get(),
         socket,
+        radio_checked: Instant::now(),
     })
 }
 impl Listener {
     pub async fn accept(&mut self) -> Result<Connection> {
         loop {
             match self.socket.accept() {
-                Ok((socket, _)) => return asynchronous(socket),
+                Ok((socket, _)) => match asynchronous(socket) {
+                    Ok(stream) => return Ok(stream),
+                    Err(error) => eprintln!("Ignored an unusable connection: {error:#}"),
+                },
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    tokio::time::sleep(Duration::from_millis(25)).await
+                    if self.radio_checked.elapsed() >= RADIO_CHECK_INTERVAL {
+                        ensure!(
+                            local_address().await? == self.address,
+                            "the Bluetooth adapter has changed"
+                        );
+                        self.radio_checked = Instant::now();
+                    }
                 }
+                Err(e) if super::abandoned_by_guest(&e) => {}
                 Err(e) => return Err(e.into()),
             }
+            tokio::time::sleep(POLL_INTERVAL).await;
         }
     }
 }

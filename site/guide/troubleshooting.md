@@ -67,6 +67,7 @@ blugit のメッセージは英語で表示されます。表示されたメッ�
 
 | メッセージ | 意味と対処 |
 |---|---|
+| `Cannot accept connections` | ホストの Bluetooth が使えなくなりました。`blugit host` は起動したままでかまいません。Bluetooth をオンに戻すと、自動で共有を再開します |
 | `Cannot read the record of device …` | その端末の登録記録が壊れています。その端末だけ接続できません。`blugit revoke` に表示されたIDを指定して記録を消し、ゲストで `blugit join` し直してください |
 | `host requires a bare repository` | 普段の作業フォルダは、そのままでは共有できません。メッセージに表示された `git clone --bare` のコマンドで共有用のコピーを作り、そちらを `blugit host` に指定してください |
 | `cannot open repository …` | 指定した場所が見つかりません。場所を確かめるか、[講座：ホスト①](/guide/#host)の手順で新しく作ってください |

@@ -192,6 +192,44 @@ fn print_host(repository: &Path, peer: &Peer, code: ConnectionCode, automatic: b
     );
 }
 
+/// Listens again after Bluetooth has been unavailable. The OS may then assign
+/// another channel, so a changed connection code has to be shown again.
+struct RadioListener<F> {
+    /// Closed while reopening, because the old listener may still hold its channel.
+    listener: Option<platform::Listener>,
+    channel: Option<Channel>,
+    code: ConnectionCode,
+    show: F,
+}
+fn connection_code(listener: &platform::Listener) -> Result<ConnectionCode> {
+    Ok(ConnectionCode(Contact {
+        address: listener.address,
+        channel: Channel::try_from(listener.channel)?,
+    }))
+}
+#[async_trait::async_trait]
+impl<F: Fn(ConnectionCode) + Send> platform::Acceptor for RadioListener<F> {
+    async fn accept(&mut self) -> Result<platform::Connection> {
+        let listener = self.listener.as_mut().context("Bluetooth is not ready")?;
+        listener.accept().await
+    }
+    async fn reopen(&mut self) -> Result<()> {
+        self.listener = None;
+        let listener = platform::listen(self.channel).await?;
+        let code = connection_code(&listener)?;
+        self.listener = Some(listener);
+        eprintln!("Bluetooth is available again; sharing has resumed.");
+        if code != self.code {
+            eprintln!(
+                "The connection code has changed. Registered guests find the new channel automatically.\n"
+            );
+            (self.show)(code);
+            self.code = code;
+        }
+        Ok(())
+    }
+}
+
 /// Git starts the remote helper itself, so --state-dir cannot reach it. Show how
 /// to select the same directory when it is not the one the helper would use.
 fn helper_environment(root: &Path, default: Option<&Path>) -> Option<String> {
@@ -247,13 +285,19 @@ pub async fn run() -> Result<u8> {
                 result=platform::listen(channel)=>result?,
                 _=rx.changed()=>{signals.abort();return Ok(130);},
             };
-            let code = ConnectionCode(Contact {
-                address: listener.address,
-                channel: Channel::try_from(listener.channel)?,
-            });
-            print_host(&repository, device.peer(), code, channel.is_none());
+            let code = connection_code(&listener)?;
+            let show = {
+                let (repository, peer) = (repository.clone(), device.peer().clone());
+                move |code| print_host(&repository, &peer, code, channel.is_none())
+            };
+            show(code);
             let result = server::run(
-                listener,
+                RadioListener {
+                    listener: Some(listener),
+                    channel,
+                    code,
+                    show,
+                },
                 Arc::new(Host::new(device, share, approvals(&repository)?)),
                 rx,
             )
@@ -269,6 +313,9 @@ pub async fn run() -> Result<u8> {
             impl platform::Acceptor for Tcp {
                 async fn accept(&mut self) -> Result<platform::Connection> {
                     Ok(Box::new(self.0.accept().await?.0))
+                }
+                async fn reopen(&mut self) -> Result<()> {
+                    Ok(())
                 }
             }
             let repository = git::validate_repository(&repository).await?;

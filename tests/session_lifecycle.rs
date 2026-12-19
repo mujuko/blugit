@@ -18,6 +18,9 @@ impl Acceptor for Queue {
     async fn accept(&mut self) -> Result<Connection> {
         self.0.recv().await.context("test acceptor closed")
     }
+    async fn reopen(&mut self) -> Result<()> {
+        anyhow::bail!("test acceptor closed")
+    }
 }
 
 #[tokio::test]

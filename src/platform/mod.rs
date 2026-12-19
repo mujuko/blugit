@@ -40,13 +40,19 @@ impl std::fmt::Display for RadioUnavailable {
 }
 #[async_trait]
 pub trait Acceptor: Send {
+    /// An error means that this listener cannot accept anything until `reopen`
+    /// succeeds. Problems with a single guest are not reported here.
     async fn accept(&mut self) -> Result<Connection>;
+    async fn reopen(&mut self) -> Result<()>;
 }
-#[async_trait]
-impl Acceptor for Listener {
-    async fn accept(&mut self) -> Result<Connection> {
-        native::Listener::accept(self).await
-    }
+/// The guest went away before its connection was accepted.
+#[cfg(not(target_os = "macos"))]
+fn abandoned_by_guest(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        error.kind(),
+        ConnectionAborted | ConnectionReset | Interrupted
+    )
 }
 pub async fn listen(channel: Option<Channel>) -> Result<Listener> {
     native::listen(channel).await

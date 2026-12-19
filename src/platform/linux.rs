@@ -47,6 +47,12 @@ pub async fn listen(channel: Option<Channel>) -> Result<Listener> {
 }
 impl Listener {
     pub async fn accept(&mut self) -> Result<Connection> {
-        Ok(Box::new(self.socket.accept().await?.0))
+        loop {
+            match self.socket.accept().await {
+                Ok((stream, _)) => return Ok(Box::new(stream)),
+                Err(error) if super::abandoned_by_guest(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 }
