@@ -347,6 +347,7 @@ mod tests {
     };
     use tokio::io::AsyncWriteExt;
 
+    // Defined in native/macos_fixtures.m, which selects fixtures by name.
     unsafe extern "C" {
         fn blugit_test_dispatch_read(fd: i32, buffer: *mut u8, size: usize) -> isize;
         fn blugit_test_reserve_unused_channel(
@@ -355,15 +356,15 @@ mod tests {
             used: u32,
             selected: *mut i32,
         ) -> i32;
-        fn blugit_test_local_services_fixture(fixture: u32, used: *mut u32) -> i32;
-        fn blugit_test_local_getter_signature(fixture: u32) -> i32;
+        fn blugit_test_local_services_fixture(fixture: *const libc::c_char, used: *mut u32) -> i32;
+        fn blugit_test_local_getter_signature(encoding: *const libc::c_char) -> i32;
         fn blugit_test_sdp_publication_generation(
             type_descriptor: *mut u32,
             count: *mut u32,
         ) -> u64;
-        fn blugit_test_sdp_generation_fixture(fixture: u32) -> u64;
-        fn blugit_test_sdp_channel_fixture(fixture: u32) -> i32;
-        fn blugit_test_publication_ownership_fixture(fixture: u32) -> u32;
+        fn blugit_test_sdp_generation_fixture(fixture: *const libc::c_char) -> u64;
+        fn blugit_test_sdp_channel_fixture(fixture: *const libc::c_char) -> i32;
+        fn blugit_test_publication_ownership_fixture(fixture: *const libc::c_char) -> u32;
         fn blugit_test_notification_filter(
             complete: i32,
             own: i32,
@@ -387,72 +388,145 @@ mod tests {
 
     #[test]
     fn local_service_query_fails_closed_without_losing_the_callers_inventory() {
-        for fixture in 0..=32 {
-            // Native error codes distinguish a missing path, ABI mismatch,
-            // invalid return/record/descriptor, count bound, and exception.
-            let expected_error = match fixture {
-                0 | 15 | 17 | 18 | 22 | 23 | 30 | 31 => 0,
-                1 => 1,
-                2 | 6 => 2,
-                3 | 7 => 3,
-                4 | 5 => 4,
-                8 | 9 | 20 => 5,
-                12 => 6,
-                13 | 14 => 7,
-                16 | 21 | 24..=29 | 32 => 8,
-                10 | 11 | 19 => 9,
-                _ => unreachable!(),
-            };
-            let mut used = 0xdead_beef;
+        // LocalServicesError in native/macos.m
+        const MISSING_CLASS: i32 = 1;
+        const MISSING_SELECTOR: i32 = 2;
+        const BAD_SIGNATURE: i32 = 3;
+        const BAD_MANAGER: i32 = 4;
+        const BAD_COLLECTION: i32 = 5;
+        const TOO_MANY: i32 = 6;
+        const BAD_RECORD: i32 = 7;
+        const BAD_PROTOCOL: i32 = 8;
+        const EXCEPTION: i32 = 9;
+        const UNTOUCHED: u32 = 0xdead_beef;
+        for (fixture, expected) in [
+            (c"no-services", Ok(0)),
+            (c"empty-record", Ok(0)),
+            (c"1024-records", Ok(0)),
+            (c"no-channel", Ok(0)),
+            (c"channel-0", Ok(0)),
+            (c"channel-0-as-uint32", Ok(0)),
+            (c"channels-1-3-13", Ok((1 << 1) | (1 << 3) | (1 << 13))),
+            (c"channel-13-and-unusable", Ok(1 << 13)),
+            (c"no-manager-class", Err(MISSING_CLASS)),
+            (c"no-manager-getter", Err(MISSING_SELECTOR)),
+            (c"no-services-getter", Err(MISSING_SELECTOR)),
+            (c"manager-getter-returns-integer", Err(BAD_SIGNATURE)),
+            (c"services-getter-returns-integer", Err(BAD_SIGNATURE)),
+            (c"manager-of-another-class", Err(BAD_MANAGER)),
+            (c"nil-manager", Err(BAD_MANAGER)),
+            (c"services-getter-returns-array", Err(BAD_COLLECTION)),
+            (c"nil-services", Err(BAD_COLLECTION)),
+            (c"array-of-records", Err(BAD_COLLECTION)),
+            (c"1025-records", Err(TOO_MANY)),
+            (c"null-record", Err(BAD_RECORD)),
+            (c"remote-record", Err(BAD_RECORD)),
+            (c"number-instead-of-protocols", Err(BAD_PROTOCOL)),
+            (c"channel-3-and-invalid", Err(BAD_PROTOCOL)),
+            (c"channel-0-as-uint64", Err(BAD_PROTOCOL)),
+            (c"channel-0-as-signed-number", Err(BAD_PROTOCOL)),
+            (c"channel-0-as-text", Err(BAD_PROTOCOL)),
+            (c"channel-0-twice", Err(BAD_PROTOCOL)),
+            (c"no-channel-and-channel-1", Err(BAD_PROTOCOL)),
+            (c"channel-minus-1", Err(BAD_PROTOCOL)),
+            (c"channel-31", Err(BAD_PROTOCOL)),
+            (c"services-getter-throws", Err(EXCEPTION)),
+            (c"manager-getter-throws", Err(EXCEPTION)),
+            (c"throwing-record", Err(EXCEPTION)),
+        ] {
+            let mut used = UNTOUCHED;
             // SAFETY: this fixture uses fake managers and in-memory SDK records.
-            let error = unsafe { blugit_test_local_services_fixture(fixture, &mut used) };
-            assert_eq!(error, expected_error, "fixture {fixture}");
-            let expected_mask = match fixture {
-                15 => (1 << 1) | (1 << 3) | (1 << 13),
-                30 => 1 << 13,
-                _ if expected_error == 0 => 0,
-                _ => 0xdead_beef,
+            let error = unsafe { blugit_test_local_services_fixture(fixture.as_ptr(), &mut used) };
+            let expected = match expected {
+                Ok(channels) => (0, channels),
+                Err(error) => (error, UNTOUCHED),
             };
-            assert_eq!(used, expected_mask, "fixture {fixture}");
+            assert_eq!((error, used), expected, "{fixture:?}");
         }
     }
 
     #[test]
     fn local_service_getters_require_a_zero_argument_object_returning_signature() {
-        for fixture in 0..=8 {
-            // SAFETY: only Foundation method signatures are constructed.
-            let accepted = unsafe { blugit_test_local_getter_signature(fixture) };
-            assert_eq!(accepted != 0, fixture <= 1, "fixture {fixture}");
+        // SAFETY: only Foundation method signatures are constructed.
+        let accepts = |encoding| unsafe { blugit_test_local_getter_signature(encoding) } != 0;
+        for getter in [c"@16@0:8", c"@16#0:8"] {
+            assert!(accepts(getter.as_ptr()), "{getter:?}");
         }
+        for (other, reason) in [
+            (c"Q16@0:8", "returns an integer"),
+            (c"v16@0:8", "returns nothing"),
+            (c"@?16@0:8", "returns a block"),
+            (c"@20@0:8i16", "takes an argument"),
+            (c"@16^v0:8", "the receiver is a pointer"),
+            (c"@16@0^v8", "the selector is a pointer"),
+        ] {
+            assert!(!accepts(other.as_ptr()), "{reason}");
+        }
+        assert!(!accepts(std::ptr::null()), "there is no signature");
     }
 
     #[test]
     fn sdp_channel_reader_checks_structure_types_and_range_without_the_sdk_getter() {
-        for fixture in 0..=25 {
-            let expected = match fixture {
-                0 => 1,
-                1 => 30,
-                2 | 23 => 13,
-                _ => 0,
-            };
+        const REJECTED: i32 = 0;
+        for (fixture, expected) in [
+            (c"uint8", 1),
+            (c"uint16", 13),
+            (c"uint32", 30),
+            (c"full-length-uuid", 13),
+            (c"no-list", REJECTED),
+            (c"number-instead-of-list", REJECTED),
+            (c"number-instead-of-protocol", REJECTED),
+            (c"number-instead-of-uuid", REJECTED),
+            (c"no-protocols", REJECTED),
+            (c"empty-protocol", REJECTED),
+            (c"only-l2cap", REJECTED),
+            (c"another-protocol", REJECTED),
+            (c"rfcomm-twice", REJECTED),
+            (c"too-many-protocols", REJECTED),
+            (c"no-number", REJECTED),
+            (c"two-numbers", REJECTED),
+            (c"text-number", REJECTED),
+            (c"signed-number", REJECTED),
+            (c"fractional-number", REJECTED),
+            (c"boolean-number", REJECTED),
+            (c"null-number", REJECTED),
+            (c"uint64", REJECTED),
+            (c"channel-0", REJECTED),
+            (c"channel-31", REJECTED),
+            (c"channel-minus-1", REJECTED),
+            (c"largest-uint32", REJECTED),
+        ] {
             // SAFETY: fixtures only construct in-memory SDK objects, without radio access.
-            let actual = unsafe { blugit_test_sdp_channel_fixture(fixture) };
-            assert_eq!(actual, expected, "fixture {fixture}");
+            let actual = unsafe { blugit_test_sdp_channel_fixture(fixture.as_ptr()) };
+            assert_eq!(actual, expected, "{fixture:?}");
         }
     }
 
     #[test]
     fn publication_cleanup_requires_the_same_class_token_and_channel_at_removal() {
-        for fixture in 0..=13 {
-            // Bits report adoption, removal, and the fake record's removal count.
-            let expected = match fixture {
-                0 => 0x103,
-                9 => 1,
-                _ => 0,
-            };
+        // Bits for recognition, for removal, and the fake record's removal count.
+        const REMOVED_ONCE: u32 = 0x103;
+        const ONLY_RECOGNIZED: u32 = 1;
+        const UNTOUCHED: u32 = 0;
+        for (fixture, expected) in [
+            (c"own", REMOVED_ONCE),
+            (c"token-replaced-before-removal", ONLY_RECOGNIZED),
+            (c"another-token", UNTOUCHED),
+            (c"no-token", UNTOUCHED),
+            (c"text-token", UNTOUCHED),
+            (c"nothing-published", UNTOUCHED),
+            (c"another-class", UNTOUCHED),
+            (c"additional-class", UNTOUCHED),
+            (c"class-without-list", UNTOUCHED),
+            (c"another-channel", UNTOUCHED),
+            (c"channel-0", UNTOUCHED),
+            (c"no-channel", UNTOUCHED),
+            (c"no-protocols", UNTOUCHED),
+            (c"no-record", UNTOUCHED),
+        ] {
             // SAFETY: the fixture overrides removal with a counter; no service is published.
-            let actual = unsafe { blugit_test_publication_ownership_fixture(fixture) };
-            assert_eq!(actual, expected, "fixture {fixture}");
+            let actual = unsafe { blugit_test_publication_ownership_fixture(fixture.as_ptr()) };
+            assert_eq!(actual, expected, "{fixture:?}");
         }
     }
 
@@ -569,14 +643,23 @@ mod tests {
 
     #[test]
     fn sdp_generation_decoder_preserves_word_order_and_rejects_wrong_shapes() {
-        let decode = |fixture| {
-            // SAFETY: native SDK fixtures take only an integer selector, no pointers or radio access.
-            unsafe { blugit_test_sdp_generation_fixture(fixture) }
-        };
-        assert_eq!(decode(0), 1_794_153_802_861);
-        assert_eq!(decode(1), u64::MAX);
-        for invalid in 2..=10 {
-            assert_eq!(decode(invalid), 0, "fixture {invalid}");
+        const REJECTED: u64 = 0;
+        for (fixture, expected) in [
+            (c"timestamp", 1_794_153_802_861),
+            (c"maximum", u64::MAX),
+            (c"no-parts", REJECTED),
+            (c"one-part", REJECTED),
+            (c"three-parts", REJECTED),
+            (c"single-uint64", REJECTED),
+            (c"narrow-high-part", REJECTED),
+            (c"narrow-low-part", REJECTED),
+            (c"signed-high-part", REJECTED),
+            (c"signed-low-part", REJECTED),
+            (c"nested-high-part", REJECTED),
+        ] {
+            // SAFETY: the fixtures only construct in-memory SDK objects, without radio access.
+            let actual = unsafe { blugit_test_sdp_generation_fixture(fixture.as_ptr()) };
+            assert_eq!(actual, expected, "{fixture:?}");
         }
     }
 

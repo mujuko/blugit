@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=native/macos.m");
+    println!("cargo:rerun-if-changed=native/macos_fixtures.m");
     println!("cargo:rerun-if-changed=native/Info.plist");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let mut build = cc::Build::new();

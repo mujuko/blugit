@@ -20,6 +20,11 @@
 #include <unistd.h>
 
 extern char **environ;
+static BOOL Diagnostics(void) { return getenv("BLUGIT_BLUETOOTH_DIAGNOSTICS") != NULL; }
+#define Report(...) fprintf(stderr, "blugit Bluetooth: " __VA_ARGS__)
+// The arguments are evaluated only when the user asked for diagnostics.
+#define Diagnose(...) do { if (Diagnostics()) Report(__VA_ARGS__); } while (0)
+
 static NSString * const ServiceUUID = @"86b63824-1066-48f5-a694-fd5ba0f90ed5";
 static NSMutableSet *LiveBridges;
 static BOOL Guest = NO;
@@ -63,19 +68,13 @@ static int ReserveChannel(const char *directory, int requested, uint32_t used, i
     return -1;
 }
 
-#ifdef BLUGIT_TEST_TRANSPORT
-int blugit_test_reserve_unused_channel(const char *directory, int requested, uint32_t used, int *selected) {
-    return ReserveChannel(directory, requested, used, selected);
-}
-#endif
-
 static BOOL RemoveOwnedPublication(IOBluetoothSDPServiceRecord *record, IOBluetoothSDPUUID *token, int expected) {
     if (!RecordMatchesPublication(record, token, expected)) return NO;
     BluetoothSDPServiceRecordHandle handle = 0;
     [record getServiceRecordHandle:&handle];
     IOReturn status = [record removeServiceRecord];
-    if (getenv("BLUGIT_BLUETOOTH_DIAGNOSTICS") || status != kIOReturnSuccess) {
-        fprintf(stderr, "blugit Bluetooth: remove owned record=0x%x status=0x%x\n", handle, status);
+    if (Diagnostics() || status != kIOReturnSuccess) {
+        Report("remove owned record=0x%x status=0x%x\n", handle, status);
     }
     return YES;
 }
@@ -84,7 +83,7 @@ static void ReleaseService(void) {
     [PublishedNotification unregister]; PublishedNotification = nil;
     if (PublishedRecord) {
         if (!RemoveOwnedPublication(PublishedRecord, PublishedToken, PublishedChannel)) {
-            fprintf(stderr, "blugit Bluetooth: ownership changed; leaving record untouched\n");
+            Report("ownership changed; leaving record untouched\n");
         }
         PublishedRecord = nil;
     }
@@ -98,7 +97,7 @@ static void InstallTermination(void) {
     TerminationSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, queue);
     dispatch_source_set_event_handler(TerminationSource, ^{
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (getenv("BLUGIT_BLUETOOTH_DIAGNOSTICS")) fprintf(stderr, "blugit Bluetooth: SIGTERM cleanup bridges=%lu\n", (unsigned long)LiveBridges.count);
+            Diagnose("SIGTERM cleanup bridges=%lu\n", (unsigned long)LiveBridges.count);
             ReleaseService(); exit(0);
         });
         // A blocked OS connect must not leave an orphaned helper after Ctrl+C.
@@ -123,43 +122,6 @@ static ssize_t ReadWhenReady(int fd, void *buffer, size_t size) {
     }
 }
 
-#ifdef BLUGIT_TEST_TRANSPORT
-// Exercise the real Dispatch I/O fd flag change without touching Bluetooth.
-// The Rust regression test waits for this marker, then delays its first write.
-ssize_t blugit_test_dispatch_read(int fd, void *buffer, size_t size) {
-    int outputFD = dup(fd);
-    if (outputFD < 0) return -1;
-    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-    dispatch_io_t channel = dispatch_io_create(DISPATCH_IO_STREAM, outputFD, queue, ^(int error) { (void)error; close(outputFD); });
-    if (!channel) { close(outputFD); return -1; }
-    dispatch_semaphore_t marker = dispatch_semaphore_create(0);
-    __block int writeError = 0;
-    dispatch_data_t bytes = dispatch_data_create("!", 1, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    dispatch_io_write(channel, 0, bytes, queue, ^(bool done, dispatch_data_t remaining, int error) {
-        (void)remaining;
-        if (error) writeError = error;
-        if (done) dispatch_semaphore_signal(marker);
-    });
-    ssize_t total = 0;
-    if (dispatch_semaphore_wait(marker, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0 || writeError) {
-        total = -1;
-    } else if (!(fcntl(fd, F_GETFL) & O_NONBLOCK)) {
-        // Do not silently pass if this OS did not exercise the actual bug.
-        errno = EINVAL;
-        total = -1;
-    } else {
-        while ((size_t)total < size) {
-            ssize_t count = ReadWhenReady(fd, (char *)buffer + total, size - (size_t)total);
-            if (count < 0) { total = -1; break; }
-            if (count == 0) break;
-            total += count;
-        }
-    }
-    dispatch_io_close(channel, DISPATCH_IO_STOP);
-    return total;
-}
-#endif
-
 static void MonitorParent(void) {
     // stdout is a bidirectional private Unix socket, not a terminal. Losing the
     // Rust parent must not leave an orphaned Bluetooth service running.
@@ -171,7 +133,7 @@ static void MonitorParent(void) {
             if (count <= 0) break;
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (getenv("BLUGIT_BLUETOOTH_DIAGNOSTICS")) fprintf(stderr, "blugit Bluetooth: parent control closed bridges=%lu\n", (unsigned long)LiveBridges.count);
+            Diagnose("parent control closed bridges=%lu\n", (unsigned long)LiveBridges.count);
             ParentGone = YES;
             ReleaseService();
             // Let active bridges drain queued final bytes/ACK before exiting.
@@ -208,8 +170,8 @@ int blugit_spawn(const char *executable, char *const *arguments, int output, pid
 static const char * const FailureGeneral = "general";
 static const char * const FailureHostUnreachable = "host-unreachable";
 
-static void FailWithCode(const char *code, NSString *message) {
-    fprintf(stderr, "blugit Bluetooth: %s\n", message.UTF8String);
+static _Noreturn void FailWithCode(const char *code, NSString *message) {
+    Report("%s\n", message.UTF8String);
     // stdout is the private control socket. Preserve the actual failure for
     // Rust instead of turning every helper exit into a permissions/radio error.
     NSString *oneLine = [[message stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
@@ -218,7 +180,14 @@ static void FailWithCode(const char *code, NSString *message) {
     exit(1);
 }
 
-static void Fail(NSString *message) { FailWithCode(FailureGeneral, message); }
+static _Noreturn void Fail(NSString *message) { FailWithCode(FailureGeneral, message); }
+
+// IOBluetooth and CoreBluetooth call back only while the main run loop runs.
+static void RunCallbacks(NSTimeInterval seconds) {
+    @autoreleasepool {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];
+    }
+}
 
 @interface PowerDelegate : NSObject <CBCentralManagerDelegate>
 @end
@@ -255,15 +224,13 @@ static CBCentralManager *WaitForBluetooth(void) {
     [application setActivationPolicy:NSApplicationActivationPolicyAccessory];
     [application finishLaunching];
     if (CBManager.authorization == CBManagerAuthorizationNotDetermined) {
-        fprintf(stderr, "blugit Bluetooth: waiting for macOS permission approval\n");
+        Report("waiting for macOS permission approval\n");
         if (@available(macOS 14.0, *)) { [application activate]; }
         else { [NSRunningApplication.currentApplication activateWithOptions:0]; }
     }
     PowerDelegate *delegate = [PowerDelegate new];
     CBCentralManager *manager = [[CBCentralManager alloc] initWithDelegate:delegate queue:nil options:@{CBCentralManagerOptionShowPowerAlertKey: @NO}];
-    if (getenv("BLUGIT_BLUETOOTH_DIAGNOSTICS")) {
-        fprintf(stderr, "blugit Bluetooth: state=%s authorization=%s\n", PowerStateName(manager.state), AuthorizationName(CBManager.authorization));
-    }
+    Diagnose("state=%s authorization=%s\n", PowerStateName(manager.state), AuthorizationName(CBManager.authorization));
     // Retain the delegate because CBCentralManager's delegate property is weak.
     static PowerDelegate *retained;
     retained = delegate;
@@ -271,7 +238,7 @@ static CBCentralManager *WaitForBluetooth(void) {
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:55];
     while (manager.state == CBManagerStateUnknown || manager.state == CBManagerStateResetting || CBManager.authorization == CBManagerAuthorizationNotDetermined) {
         if (deadline.timeIntervalSinceNow <= 0) Fail([NSString stringWithFormat:@"Bluetooth initialization timed out (state=%s, authorization=%s); check blugit's Bluetooth permission prompt", PowerStateName(manager.state), AuthorizationName(CBManager.authorization)]);
-        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        RunCallbacks(0.05);
     }
     if (manager.state != CBManagerStatePoweredOn) Fail([NSString stringWithFormat:@"Bluetooth is unavailable (state=%s, authorization=%s)", PowerStateName(manager.state), AuthorizationName(CBManager.authorization)]);
     return manager;
@@ -308,18 +275,16 @@ int main(int argc, char **argv) {
 }
 - (BOOL)attach:(IOBluetoothRFCOMMChannel *)channel path:(NSString *)path {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) { fprintf(stderr, "blugit Bluetooth: local socket failed: %s\n", strerror(errno)); return NO; }
+    if (fd < 0) { Report("local socket failed: %s\n", strerror(errno)); return NO; }
     struct sockaddr_un address = {0};
     address.sun_family = AF_UNIX;
     const char *name = path.fileSystemRepresentation;
-    if (strlen(name) >= sizeof(address.sun_path)) { fprintf(stderr, "blugit Bluetooth: local socket path is too long\n"); close(fd); return NO; }
+    if (strlen(name) >= sizeof(address.sun_path)) { Report("local socket path is too long\n"); close(fd); return NO; }
     strlcpy(address.sun_path, name, sizeof(address.sun_path));
     if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
-        fprintf(stderr, "blugit Bluetooth: local connect failed: %s\n", strerror(errno)); close(fd); return NO;
+        Report("local connect failed: %s\n", strerror(errno)); close(fd); return NO;
     }
-    if (getenv("BLUGIT_BLUETOOTH_DIAGNOSTICS")) {
-        fprintf(stderr, "blugit Bluetooth: local stream attached bridge=%p channel=%u object=%llu fd=%d pending=%lu\n", (__bridge void *)self, channel.getChannelID, (unsigned long long)channel.getObjectID, fd, (unsigned long)self.pending);
-    }
+    Diagnose("local stream attached bridge=%p channel=%u object=%llu fd=%d pending=%lu\n", (__bridge void *)self, channel.getChannelID, (unsigned long long)channel.getObjectID, fd, (unsigned long)self.pending);
     int yes = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
     self.fd = fd;
@@ -330,7 +295,7 @@ int main(int argc, char **argv) {
     if (outputFD < 0) { close(fd); self.fd = -1; return NO; }
     self.output = dispatch_io_create(DISPATCH_IO_STREAM, outputFD, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(int error) { (void)error; close(outputFD); });
     IOReturn delegateStatus = [channel setDelegate:self];
-    if (getenv("BLUGIT_BLUETOOTH_DIAGNOSTICS")) fprintf(stderr, "blugit Bluetooth: bridge=%p delegate status=0x%x channel=%u object=%llu\n", (__bridge void *)self, delegateStatus, channel.getChannelID, (unsigned long long)channel.getObjectID);
+    Diagnose("bridge=%p delegate status=0x%x channel=%u object=%llu\n", (__bridge void *)self, delegateStatus, channel.getChannelID, (unsigned long long)channel.getObjectID);
     [LiveBridges addObject:self];
     if (self.early.length) {
         NSData *early = [self.early copy];
@@ -349,16 +314,16 @@ int main(int argc, char **argv) {
             NSMutableData *buffer = [NSMutableData dataWithLength:mtu];
             ssize_t count = ReadWhenReady(fd, buffer.mutableBytes, mtu);
             int readError = count < 0 ? errno : 0;
-            if (getenv("BLUGIT_BLUETOOTH_DIAGNOSTICS") && !bridge.loggedLocalRead) {
+            if (Diagnostics() && !bridge.loggedLocalRead) {
                 bridge.loggedLocalRead = YES;
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    fprintf(stderr, "blugit Bluetooth: bridge=%p first local read channel=%u object=%llu length=%zd pending=%lu closed=%d\n", (__bridge void *)bridge, bridge.channel.getChannelID, (unsigned long long)bridge.channel.getObjectID, count, (unsigned long)bridge.pending, bridge.closed);
+                    Report("bridge=%p first local read channel=%u object=%llu length=%zd pending=%lu closed=%d\n", (__bridge void *)bridge, bridge.channel.getChannelID, (unsigned long long)bridge.channel.getObjectID, count, (unsigned long)bridge.pending, bridge.closed);
                 });
             }
             if (count <= 0) {
                 int error = readError;
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (error) fprintf(stderr, "blugit Bluetooth: local stream read failed: %s\n", strerror(error));
+                    if (error) Report("local stream read failed: %s\n", strerror(error));
                     [weak finish];
                 });
                 break;
@@ -400,9 +365,9 @@ int main(int argc, char **argv) {
     [self rfcommChannelWriteComplete:channel refcon:refcon status:status bytesWritten:self.writing.length];
 }
 - (void)rfcommChannelData:(IOBluetoothRFCOMMChannel *)channel data:(void *)data length:(size_t)length {
-    if (getenv("BLUGIT_BLUETOOTH_DIAGNOSTICS") && !self.loggedRFCOMMData) {
+    if (Diagnostics() && !self.loggedRFCOMMData) {
         self.loggedRFCOMMData = YES;
-        fprintf(stderr, "blugit Bluetooth: bridge=%p first RFCOMM data channel=%u object=%llu length=%zu pending=%lu closed=%d\n", (__bridge void *)self, channel.getChannelID, (unsigned long long)channel.getObjectID, length, (unsigned long)self.pending, self.closed);
+        Report("bridge=%p first RFCOMM data channel=%u object=%llu length=%zu pending=%lu closed=%d\n", (__bridge void *)self, channel.getChannelID, (unsigned long long)channel.getObjectID, length, (unsigned long)self.pending, self.closed);
     }
     if (self.closed) return;
     if (!self.output) {
@@ -427,14 +392,14 @@ int main(int argc, char **argv) {
     });
 }
 - (void)rfcommChannelClosed:(IOBluetoothRFCOMMChannel *)channel {
-    if (getenv("BLUGIT_BLUETOOTH_DIAGNOSTICS")) fprintf(stderr, "blugit Bluetooth: bridge=%p closed channel=%u object=%llu pending=%lu already-closed=%d\n", (__bridge void *)self, channel.getChannelID, (unsigned long long)channel.getObjectID, (unsigned long)self.pending, self.closed);
+    Diagnose("bridge=%p closed channel=%u object=%llu pending=%lu already-closed=%d\n", (__bridge void *)self, channel.getChannelID, (unsigned long long)channel.getObjectID, (unsigned long)self.pending, self.closed);
     if (self.output) {
         __weak Bridge *weak = self;
         dispatch_io_barrier(self.output, ^{ dispatch_async(dispatch_get_main_queue(), ^{ [weak finish]; }); });
     } else { [self finish]; }
 }
 - (void)finish {
-    if (getenv("BLUGIT_BLUETOOTH_DIAGNOSTICS")) fprintf(stderr, "blugit Bluetooth: bridge=%p finish channel=%u object=%llu pending=%lu already-closed=%d\n", (__bridge void *)self, self.channel.getChannelID, (unsigned long long)self.channel.getObjectID, (unsigned long)self.pending, self.closed);
+    Diagnose("bridge=%p finish channel=%u object=%llu pending=%lu already-closed=%d\n", (__bridge void *)self, self.channel.getChannelID, (unsigned long long)self.channel.getObjectID, (unsigned long)self.pending, self.closed);
     if (self.closed) return;
     self.closed = YES;
     [self.channel setDelegate:nil];
@@ -470,18 +435,14 @@ static BOOL AcceptNotification(BOOL registrationComplete, BOOL own, BOOL existin
     BOOL own = PublishedNotification && notification == PublishedNotification
         && RecordMatchesPublication(PublishedRecord, PublishedToken, self.expected);
     if (!AcceptNotification(self.registrationComplete, own, existing, self.expected, channel.getChannelID, channel.isIncoming)) {
-        if (getenv("BLUGIT_BLUETOOTH_DIAGNOSTICS")) {
-            fprintf(stderr, "blugit Bluetooth: ignored notification own=%d channel=%u incoming=%d expected=%u existing=%d registering=%d\n", own, channel.getChannelID, channel.isIncoming, self.expected, existing, !self.registrationComplete);
-        }
+        Diagnose("ignored notification own=%d channel=%u incoming=%d expected=%u existing=%d registering=%d\n", own, channel.getChannelID, channel.isIncoming, self.expected, existing, !self.registrationComplete);
         return;
     }
-    if (getenv("BLUGIT_BLUETOOTH_DIAGNOSTICS")) {
-        fprintf(stderr, "blugit Bluetooth: incoming channel=%u incoming=%d open=%d object=%llu expected=%u\n", channel.getChannelID, channel.isIncoming, channel.isOpen, (unsigned long long)channel.getObjectID, self.expected);
-    }
+    Diagnose("incoming channel=%u incoming=%d open=%d object=%llu expected=%u\n", channel.getChannelID, channel.isIncoming, channel.isOpen, (unsigned long long)channel.getObjectID, self.expected);
     // macOS cannot safely hold two RFCOMM channels to the same device.
     for (Bridge *bridge in LiveBridges) {
         if ([bridge.channel.getDevice.addressString isEqualToString:channel.getDevice.addressString]) {
-            if (getenv("BLUGIT_BLUETOOTH_DIAGNOSTICS")) fprintf(stderr, "blugit Bluetooth: rejected duplicate peer bridge\n");
+            Diagnose("rejected duplicate peer bridge\n");
             return;
         }
     }
@@ -723,323 +684,6 @@ static NSDictionary *ServiceRecord(int channel, IOBluetoothSDPUUID *token) {
     };
 }
 
-#ifdef BLUGIT_TEST_TRANSPORT
-// Decode through the SDK to catch a wrong SDP type, width, or NSNumber
-// conversion without publishing a service or initializing the radio.
-uint64_t blugit_test_sdp_publication_generation(uint32_t *type, uint32_t *count) {
-    @autoreleasepool {
-        IOBluetoothSDPDataElement *element = [IOBluetoothSDPDataElement withElementValue:ServiceRecord(10, UUIDValue(NSUUID.UUID.UUIDString))[@"0200"]];
-        *type = element.getTypeDescriptor;
-        *count = (uint32_t)element.getArrayValue.count;
-        return ReadPublicationGeneration(element);
-    }
-}
-
-uint64_t blugit_test_sdp_generation_fixture(uint32_t fixture) {
-    @autoreleasepool {
-        id high = SDPUnsigned32(417), low = SDPUnsigned32(UINT32_C(3152440429));
-        id narrow = @{@"DataElementType": @1, @"DataElementSize": @2, @"DataElementValue": @417};
-        id signedPart = @{@"DataElementType": @2, @"DataElementSize": @4, @"DataElementValue": @417};
-        id value;
-        switch (fixture) {
-            case 0: value = @[high, low]; break; // 1794153802861 ms, asymmetric halves.
-            case 1: value = @[SDPUnsigned32(UINT32_MAX), SDPUnsigned32(UINT32_MAX)]; break;
-            case 2: value = @[]; break;
-            case 3: value = @[high]; break;
-            case 4: value = @[high, low, low]; break;
-            case 5: value = @{@"DataElementType": @1, @"DataElementSize": @8, @"DataElementValue": @1794153802861ULL}; break;
-            case 6: value = @[narrow, low]; break;
-            case 7: value = @[high, narrow]; break;
-            case 8: value = @[signedPart, low]; break;
-            case 9: value = @[high, signedPart]; break;
-            case 10: value = @[@[high], low]; break;
-            default: return 0;
-        }
-        return ReadPublicationGeneration([IOBluetoothSDPDataElement withElementValue:value]);
-    }
-}
-#endif
-
-#ifdef BLUGIT_TEST_TRANSPORT
-// These fixtures only construct in-memory SDK values. They never publish a
-// service, register a notification, initialize the radio, or remove a service.
-int blugit_test_sdp_channel_fixture(uint32_t fixture) {
-    @autoreleasepool {
-        id l2cap = @[[IOBluetoothSDPUUID uuid16:0x0100]];
-        id uuid = [IOBluetoothSDPUUID uuid16:0x0003];
-        id number = @{@"DataElementType": @1, @"DataElementSize": @1, @"DataElementValue": @1};
-        id value;
-        switch (fixture) {
-            case 0: value = @[l2cap, @[uuid, number]]; break;
-            case 1: value = @[l2cap, @[uuid, SDPUnsigned32(30)]]; break;
-            case 2: value = @[l2cap, @[uuid, @{@"DataElementType": @1, @"DataElementSize": @2, @"DataElementValue": @13}]]; break;
-            case 3: value = nil; break;
-            case 4: value = @7; break;
-            case 5: value = @[l2cap, @[uuid]]; break;
-            case 6: value = @[l2cap, @[uuid, SDPUnsigned32(0)]]; break;
-            case 7: value = @[l2cap, @[uuid, SDPUnsigned32(31)]]; break;
-            case 8: value = @[l2cap, @[uuid, @{@"DataElementType": @1, @"DataElementSize": @4, @"DataElementValue": @(-1)}]]; break;
-            case 9: value = @[l2cap, @[uuid, @{@"DataElementType": @2, @"DataElementSize": @4, @"DataElementValue": @3}]]; break;
-            case 10: value = @[l2cap, @[uuid, @"3"]]; break;
-            case 11: case 12: case 19: {
-                id raw = fixture == 11 ? @2.5 : fixture == 12 ? @YES : NSNull.null;
-                IOBluetoothSDPDataElement *bad = [IOBluetoothSDPDataElement withType:1 sizeDescriptor:2 size:4 value:raw];
-                IOBluetoothSDPDataElement *uuidElement = [IOBluetoothSDPDataElement withElementValue:uuid];
-                IOBluetoothSDPDataElement *descriptor = [IOBluetoothSDPDataElement withType:6 sizeDescriptor:5 size:0 value:@[uuidElement, bad]];
-                IOBluetoothSDPDataElement *root = [IOBluetoothSDPDataElement withType:6 sizeDescriptor:5 size:0 value:@[descriptor]];
-                BluetoothRFCOMMChannelID channel = 0xfe;
-                BOOL valid = ReadRFCOMMChannel(root, &channel);
-                return valid ? channel : channel == 0xfe ? 0 : -2;
-            }
-            case 13: value = @[l2cap, @[uuid, @{@"DataElementType": @1, @"DataElementSize": @8, @"DataElementValue": @3}]]; break;
-            case 14: value = @[l2cap, @[@3, number]]; break;
-            case 15: value = @[l2cap]; break;
-            case 16: value = @[l2cap, @[uuid, number], @[uuid, number]]; break;
-            case 17: value = @[l2cap, @[uuid, number, number]]; break;
-            case 18: value = @[l2cap, @[[IOBluetoothSDPUUID uuid16:4], number]]; break;
-            case 20: value = @[@3]; break;
-            case 21: value = @[]; break;
-            case 22: value = @[l2cap, @[]]; break;
-            case 23: value = @[l2cap, @[[uuid getUUIDWithLength:16], SDPUnsigned32(13)]]; break;
-            case 24: value = @[l2cap, @[uuid, SDPUnsigned32(UINT32_MAX)]]; break;
-            case 25: {
-                NSMutableArray *many = [NSMutableArray new];
-                for (int i = 0; i < 17; ++i) [many addObject:l2cap];
-                [many addObject:@[uuid, number]];
-                value = many; break;
-            }
-            default: return -1;
-        }
-        BluetoothRFCOMMChannelID channel = 0xfe;
-        IOBluetoothSDPDataElement *element = value ? [IOBluetoothSDPDataElement withElementValue:value] : nil;
-        BOOL valid = ReadRFCOMMChannel(element, &channel);
-        return valid ? channel : channel == 0xfe ? 0 : -2;
-    }
-}
-
-@interface TestPublicationRecord : IOBluetoothSDPServiceRecord
-@property(nonatomic) uint32_t removals;
-@property(nonatomic, strong) IOBluetoothSDPDataElement *replacementToken;
-@end
-@implementation TestPublicationRecord
-- (IOBluetoothSDPDataElement *)getAttributeDataElement:(BluetoothSDPServiceAttributeID)attribute {
-    if (attribute == 0x0201 && self.replacementToken) return self.replacementToken;
-    return [super getAttributeDataElement:attribute];
-}
-- (IOReturn)removeServiceRecord { self.removals += 1; return kIOReturnSuccess; }
-@end
-
-uint32_t blugit_test_publication_ownership_fixture(uint32_t fixture) {
-    @autoreleasepool {
-        IOBluetoothSDPUUID *token = UUIDValue(@"a5eec324-849f-4a9f-90dc-42767a3e104b");
-        IOBluetoothSDPUUID *other = UUIDValue(@"74243fef-d7dd-459b-8b7f-106740c49350");
-        NSMutableDictionary *definition = [ServiceRecord(1, token) mutableCopy];
-        switch (fixture) {
-            case 0: break;
-            case 1: definition[@"0201"] = other; break;
-            case 2: [definition removeObjectForKey:@"0201"]; break;
-            case 3: definition[@"0001"] = @[UUIDValue(ServiceUUID), other]; break;
-            case 4: definition[@"0001"] = @[other]; break;
-            case 5: definition[@"0004"] = ServiceRecord(2, token)[@"0004"]; break;
-            case 6: [definition removeObjectForKey:@"0004"]; break;
-            case 7: definition[@"0201"] = @"a5eec324-849f-4a9f-90dc-42767a3e104b"; break;
-            case 8: definition[@"0001"] = UUIDValue(ServiceUUID); break;
-            case 9: break; // Adoption succeeds, then ownership changes before cleanup.
-            case 10: token = nil; break;
-            case 11: break;
-            case 12: definition[@"0004"] = ServiceRecord(0, token)[@"0004"]; break;
-            case 13: definition[@"0004"] = @[@[[IOBluetoothSDPUUID uuid16:0x0100]], @[[IOBluetoothSDPUUID uuid16:3]]]; break;
-            default: return UINT32_MAX;
-        }
-        // The record initializer takes decoded numeric attribute keys and SDK
-        // elements, unlike the publication factory's plist dictionary format.
-        NSMutableDictionary *attributes = [NSMutableDictionary new];
-        for (NSString *key in definition) {
-            unsigned attribute = 0;
-            [[NSScanner scannerWithString:key] scanHexInt:&attribute];
-            attributes[@(attribute)] = [IOBluetoothSDPDataElement withElementValue:definition[key]];
-        }
-        TestPublicationRecord *record = fixture == 11 ? nil : [[TestPublicationRecord alloc] initWithServiceDictionary:attributes device:nil];
-        BOOL matches = RecordMatchesPublication(record, token, 1);
-        if (fixture == 9) record.replacementToken = [IOBluetoothSDPDataElement withElementValue:other];
-        BOOL removed = RemoveOwnedPublication(record, token, 1);
-        return (matches ? 1 : 0) | (removed ? 2 : 0) | (record.removals << 8);
-    }
-}
-
-int blugit_test_notification_filter(int complete, int own, int existing, int expected, int actual, int incoming) {
-    return AcceptNotification(complete != 0, own != 0, existing != 0, expected, actual, incoming != 0);
-}
-#endif
-
-#ifdef BLUGIT_TEST_TRANSPORT
-static IOBluetoothSDPServiceRecord *InMemoryRecord(NSDictionary *definition) {
-    NSMutableDictionary *attributes = [NSMutableDictionary new];
-    for (NSString *key in definition) {
-        unsigned attribute = 0;
-        [[NSScanner scannerWithString:key] scanHexInt:&attribute];
-        attributes[@(attribute)] = [IOBluetoothSDPDataElement withElementValue:definition[key]];
-    }
-    return [[IOBluetoothSDPServiceRecord alloc] initWithServiceDictionary:attributes device:nil];
-}
-
-@interface FakeLocalServiceManager : NSObject
-+ (id)sharedDeviceManager;
-- (id)getLocalServices;
-@end
-@implementation FakeLocalServiceManager
-+ (id)sharedDeviceManager { return [self new]; }
-- (id)getLocalServices { return @{}; }
-@end
-
-@interface FakeWrongManager : FakeLocalServiceManager @end
-@implementation FakeWrongManager
-+ (id)sharedDeviceManager { return [NSObject new]; }
-@end
-@interface FakeNilManager : FakeLocalServiceManager @end
-@implementation FakeNilManager
-+ (id)sharedDeviceManager { return nil; }
-@end
-@interface FakeThrowingManager : FakeLocalServiceManager @end
-@implementation FakeThrowingManager
-+ (id)sharedDeviceManager { [NSException raise:@"Fixture" format:@"read failed"]; return nil; }
-@end
-@interface FakeThrowingServices : FakeLocalServiceManager @end
-@implementation FakeThrowingServices
-- (id)getLocalServices { [NSException raise:@"Fixture" format:@"read failed"]; return nil; }
-@end
-@interface FakeWrongCollection : FakeLocalServiceManager @end
-@implementation FakeWrongCollection
-- (id)getLocalServices { return @[]; }
-@end
-@interface FakeNilCollection : FakeLocalServiceManager @end
-@implementation FakeNilCollection
-- (id)getLocalServices { return nil; }
-@end
-@interface FakeMissingServices : NSObject
-+ (id)sharedDeviceManager;
-@end
-@implementation FakeMissingServices
-+ (id)sharedDeviceManager { return [self new]; }
-@end
-@interface FakeWrongSharedSignature : NSObject
-+ (uint64_t)sharedDeviceManager;
-@end
-@implementation FakeWrongSharedSignature
-+ (uint64_t)sharedDeviceManager { return 0; }
-@end
-@interface FakeWrongServicesSignature : NSObject
-+ (id)sharedDeviceManager;
-- (uint64_t)getLocalServices;
-@end
-@implementation FakeWrongServicesSignature
-+ (id)sharedDeviceManager { return [self new]; }
-- (uint64_t)getLocalServices { return 0; }
-@end
-
-@interface FakeRemoteRecord : IOBluetoothSDPServiceRecord @end
-@implementation FakeRemoteRecord
-- (IOBluetoothDevice *)device { return (IOBluetoothDevice *)NSNull.null; }
-@end
-@interface FakeThrowingRecord : IOBluetoothSDPServiceRecord @end
-@implementation FakeThrowingRecord
-- (IOBluetoothSDPDataElement *)getAttributeDataElement:(BluetoothSDPServiceAttributeID)attribute {
-    (void)attribute;
-    [NSException raise:@"Fixture" format:@"read failed"]; return nil;
-}
-@end
-
-int blugit_test_local_services_fixture(uint32_t fixture, uint32_t *used) {
-    @autoreleasepool {
-        switch (fixture) {
-            case 0: return UsedChannelsFromManager(FakeLocalServiceManager.class, used);
-            case 1: return UsedChannelsFromManager(Nil, used);
-            case 2: return UsedChannelsFromManager(NSObject.class, used);
-            case 3: return UsedChannelsFromManager(FakeWrongSharedSignature.class, used);
-            case 4: return UsedChannelsFromManager(FakeWrongManager.class, used);
-            case 5: return UsedChannelsFromManager(FakeNilManager.class, used);
-            case 6: return UsedChannelsFromManager(FakeMissingServices.class, used);
-            case 7: return UsedChannelsFromManager(FakeWrongServicesSignature.class, used);
-            case 8: return UsedChannelsFromManager(FakeWrongCollection.class, used);
-            case 9: return UsedChannelsFromManager(FakeNilCollection.class, used);
-            case 10: return UsedChannelsFromManager(FakeThrowingServices.class, used);
-            case 11: return UsedChannelsFromManager(FakeThrowingManager.class, used);
-        }
-        @try {
-            IOBluetoothSDPUUID *token = UUIDValue(@"3199a220-1f9e-4f15-9d97-5f7d6b801330");
-            id records;
-            switch (fixture) {
-                case 12: case 22: {
-                    NSMutableDictionary *many = [NSMutableDictionary new];
-                    id record = InMemoryRecord(@{});
-                    for (unsigned i = 0; i < (fixture == 12 ? 1025 : 1024); ++i) many[@(i)] = record;
-                    records = many; break;
-                }
-                case 13: records = @{@1:NSNull.null}; break;
-                case 14: records = @{@1:[[FakeRemoteRecord alloc] initWithServiceDictionary:@{} device:nil]}; break;
-                case 15: {
-                    NSMutableDictionary *foreign = [ServiceRecord(3, token) mutableCopy];
-                    // Another service class is only an in-memory SDK object,
-                    // never published. Its number must be avoided as well.
-                    foreign[@"0001"] = @[token];
-                    records = @{@1:InMemoryRecord(ServiceRecord(1, token)),
-                                @2:InMemoryRecord(ServiceRecord(13, token)),
-                                @3:InMemoryRecord(foreign),
-                                @4:InMemoryRecord(@{@"0001":@[token]}),
-                                @5:InMemoryRecord(@{@"0004":@[@[[IOBluetoothSDPUUID uuid16:0x0100]]]}),
-                                @6:InMemoryRecord(ServiceRecord(13, token))};
-                    break;
-                }
-                case 16: records = @{@1:InMemoryRecord(@{@"0004":@3})}; break;
-                // Exact structures read back from our earlier zero/omit
-                // probes: no usable port, not an unknown malformed record.
-                case 17: records = @{@1:InMemoryRecord(@{@"0004":@[@[[IOBluetoothSDPUUID uuid32:0x0100]], @[[IOBluetoothSDPUUID uuid32:3]]]})}; break;
-                case 18: records = @{@1:InMemoryRecord(ServiceRecord(0, token))}; break;
-                case 19: records = @{@1:[[FakeThrowingRecord alloc] initWithServiceDictionary:@{} device:nil]}; break;
-                case 20: records = @[@1]; break;
-                case 21: records = @{@1:InMemoryRecord(ServiceRecord(3, token)), @2:InMemoryRecord(ServiceRecord(31, token))}; break;
-                case 23: records = @{@1:InMemoryRecord(@{})}; break;
-                case 24: records = @{@1:InMemoryRecord(@{@"0004":@[@[[IOBluetoothSDPUUID uuid16:3], @{@"DataElementType":@2, @"DataElementSize":@4, @"DataElementValue":@0}]]})}; break;
-                case 25: records = @{@1:InMemoryRecord(@{@"0004":@[@[[IOBluetoothSDPUUID uuid16:3]], @[[IOBluetoothSDPUUID uuid16:3], SDPUnsigned32(1)]]})}; break;
-                case 26: records = @{@1:InMemoryRecord(ServiceRecord(-1, token))}; break;
-                case 27: records = @{@1:InMemoryRecord(ServiceRecord(31, token))}; break;
-                case 28: records = @{@1:InMemoryRecord(@{@"0004":@[@[[IOBluetoothSDPUUID uuid16:3], @{@"DataElementType":@1, @"DataElementSize":@8, @"DataElementValue":@0}]]})}; break;
-                case 29: records = @{@1:InMemoryRecord(@{@"0004":@[@[[IOBluetoothSDPUUID uuid16:3], @"0"]]})}; break;
-                case 30: records = @{@1:InMemoryRecord(ServiceRecord(0, token)),
-                                    @2:InMemoryRecord(@{@"0004":@[@[[IOBluetoothSDPUUID uuid32:0x0100]], @[[IOBluetoothSDPUUID uuid32:3]]]}),
-                                    @3:InMemoryRecord(ServiceRecord(13, token))}; break;
-                case 31: records = @{@1:InMemoryRecord(@{@"0004":@[@[[IOBluetoothSDPUUID uuid32:0x0100]], @[[IOBluetoothSDPUUID uuid32:3], SDPUnsigned32(0)]]})}; break;
-                case 32: records = @{@1:InMemoryRecord(@{@"0004":@[@[[IOBluetoothSDPUUID uuid16:3], SDPUnsigned32(0)], @[[IOBluetoothSDPUUID uuid16:3], SDPUnsigned32(0)]]})}; break;
-                default: return -1;
-            }
-            return ChannelsFromLocalServices(records, used);
-        } @catch (NSException *exception) {
-            (void)exception;
-            return LocalServicesException;
-        }
-    }
-}
-
-int blugit_test_local_getter_signature(uint32_t fixture) {
-    @autoreleasepool {
-        const char *encoding;
-        switch (fixture) {
-            case 0: encoding = "@16@0:8"; break;
-            case 1: encoding = "@16#0:8"; break;
-            case 2: encoding = "Q16@0:8"; break;
-            case 3: encoding = "v16@0:8"; break;
-            case 4: encoding = "@20@0:8i16"; break;
-            case 5: encoding = "@16^v0:8"; break;
-            case 6: encoding = "@16@0^v8"; break;
-            case 7: encoding = "@?16@0:8"; break;
-            case 8: return ValidLocalGetterSignature(nil);
-            default: return -1;
-        }
-        return ValidLocalGetterSignature([NSMethodSignature signatureWithObjCTypes:encoding]);
-    }
-}
-#endif
-
 @interface SDPQuery : NSObject
 @property(nonatomic, strong) IOBluetoothDevice *device;
 @property(atomic) BOOL done;
@@ -1062,13 +706,11 @@ static void DiscoverChannels(NSString *address) {
     ActiveSDPQuery = [SDPQuery new];
     SDPQuery *query = ActiveSDPQuery;
     query.device = device;
-    uuid_t bytes;
-    [[[NSUUID alloc] initWithUUIDString:ServiceUUID] getUUIDBytes:bytes];
-    NSArray *uuids = @[[IOBluetoothSDPUUID uuidWithBytes:bytes length:16]];
+    NSArray *uuids = @[UUIDValue(ServiceUUID)];
     IOReturn status = device ? [device performSDPQuery:query uuids:uuids] : kIOReturnBadArgument;
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:6];
     while (status == kIOReturnSuccess && !query.done && deadline.timeIntervalSinceNow > 0) {
-        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        RunCallbacks(0.05);
     }
     uint64_t generation[31] = {0};
     BOOL seen[31] = {NO};
@@ -1081,8 +723,8 @@ static void DiscoverChannels(NSString *address) {
             seen[channel] = YES;
             generation[channel] = MAX(generation[channel], value);
         }
-    } else if (getenv("BLUGIT_BLUETOOTH_DIAGNOSTICS")) {
-        fprintf(stderr, "blugit Bluetooth: SDP query incomplete start=0x%x done=%d status=0x%x\n", status, query.done, query.status);
+    } else {
+        Diagnose("SDP query incomplete start=0x%x done=%d status=0x%x\n", status, query.done, query.status);
     }
     // One bounded line, at most 30 unique valid channels. These are hints only.
     printf("CHANNELS");
@@ -1098,7 +740,104 @@ static void DiscoverChannels(NSString *address) {
         ++candidateCount;
     }
     puts("");
-    if (getenv("BLUGIT_BLUETOOTH_DIAGNOSTICS")) fprintf(stderr, "blugit Bluetooth: SDP discovery returned %d candidate(s)\n", candidateCount);
+    Diagnose("SDP discovery returned %d candidate(s)\n", candidateCount);
+}
+
+// The reservation namespace is independent of BLUGIT_HOME and the helper binary
+// cache. Never unlink its files: an existing inode may still be locked by another
+// process.
+static NSString *ReservationDirectory(NSString *address) {
+    NSString *directory = [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/blugit/channels"] stringByAppendingPathComponent:address];
+    NSError *error = nil;
+    if (![[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:&error]) {
+        Fail([NSString stringWithFormat:@"Cannot create RFCOMM reservation directory: %@", error.localizedDescription]);
+    }
+    return directory;
+}
+
+// Publish the service and own it through the Published variables. 0 requests any
+// channel that has no advertisement and that no other blugit process holds.
+static void PublishService(NSString *address, int requested) {
+    if (requested < 0 || requested > 30) Fail(@"Invalid RFCOMM channel");
+    uint32_t used = UsedLocalChannels();
+    if (requested && (used & (UINT32_C(1) << requested))) {
+        Fail(@"Requested RFCOMM channel already has a local advertisement, including a retired service; omit --channel to choose an unused channel");
+    }
+    NSString *directory = ReservationDirectory(address);
+    for (;;) {
+        int candidate = 0;
+        int reservation = ReserveChannel(directory.fileSystemRepresentation, requested, used, &candidate);
+        if (reservation < 0) {
+            if (errno == EADDRINUSE) Fail(requested ? @"Requested RFCOMM channel is unavailable; omit --channel for automatic allocation" : @"No free RFCOMM channel is available");
+            Fail([NSString stringWithFormat:@"Cannot reserve RFCOMM channel: %s", strerror(errno)]);
+        }
+        // A process may have published and exited since the first inventory.
+        // Recheck while holding this number's lock, so no cooperating blugit
+        // process can publish it in the gap.
+        used |= UsedLocalChannels();
+        if (used & (UINT32_C(1) << candidate)) {
+            close(reservation);
+            if (requested) Fail(@"Requested RFCOMM channel now has a local advertisement; omit --channel to choose an unused channel");
+            continue;
+        }
+        IOBluetoothSDPUUID *token = UUIDValue(NSUUID.UUID.UUIDString);
+        IOBluetoothSDPServiceRecord *record = [IOBluetoothSDPServiceRecord publishedServiceRecordWithDictionary:ServiceRecord(candidate, token)];
+        if (!RecordMatchesPublication(record, token, candidate)) {
+            // A factory can return a pre-existing service. Never adopt or
+            // remove any return value that fails our complete identity.
+            Report("publication identity mismatch channel=%d; returned record left untouched\n", candidate);
+            close(reservation);
+            Fail(@"Cannot verify the new RFCOMM publication; returned record left untouched");
+        }
+        PublishedRecord = record;
+        PublishedToken = token;
+        PublishedChannel = (BluetoothRFCOMMChannelID)candidate;
+        ChannelReservation = reservation;
+        atexit(ReleaseReservation);
+        break;
+    }
+    if (Diagnostics()) {
+        BluetoothSDPServiceRecordHandle handle = 0;
+        IOReturn status = [PublishedRecord getServiceRecordHandle:&handle];
+        uint64_t generation = ReadPublicationGeneration([PublishedRecord getAttributeDataElement:0x0200]);
+        Report("published channel=%u record=0x%x generation=%llu status=0x%x token=%s\n", PublishedChannel, handle, (unsigned long long)generation, status, PublishedToken.description.UTF8String);
+    }
+}
+
+// Pass each guest to the Unix socket at path until the parent or the radio stops.
+static _Noreturn void ServeGuests(CBCentralManager *power, NSString *address, NSString *path, int requested) {
+    PublishService(address, requested);
+    __attribute__((objc_precise_lifetime)) Listener *listener = [Listener new];
+    listener.path = path;
+    listener.existingChannels = [NSMutableSet new];
+    listener.expected = PublishedChannel;
+    PublishedNotification = [IOBluetoothRFCOMMChannel registerForChannelOpenNotifications:listener selector:@selector(opened:channel:) withChannelID:PublishedChannel direction:kIOBluetoothUserNotificationChannelDirectionIncoming];
+    if (!PublishedNotification) { ReleaseService(); Fail(@"Cannot listen on allocated RFCOMM channel"); }
+    listener.registrationComplete = YES;
+    printf("READY\t%s\t%d\n", address.UTF8String, PublishedChannel);
+    for (;;) {
+        RunCallbacks(0.1);
+        if (power.state != CBManagerStatePoweredOn) { ReleaseService(); Fail(@"Bluetooth stopped"); }
+    }
+}
+
+// Connect the Unix socket at path to a host. Bridge ends the process with the link.
+static _Noreturn void ConnectToHost(NSString *address, int number, NSString *path) {
+    Guest = YES;
+    puts("POWER");
+    if (number < 1 || number > 30) Fail(@"A direct RFCOMM channel is required");
+    IOBluetoothDevice *device = [IOBluetoothDevice deviceWithAddressString:address];
+    if (!device) Fail(@"Invalid remote Bluetooth address");
+    // This link is opened before any RFCOMM channel on the device.
+    IOReturn status = [device openConnection];
+    if (status != kIOReturnSuccess) FailWithCode(FailureHostUnreachable, [NSString stringWithFormat:@"Baseband connection failed: 0x%x", status]);
+    Bridge *bridge = [Bridge new];
+    IOBluetoothRFCOMMChannel *channel = nil;
+    status = [device openRFCOMMChannelSync:&channel withChannelID:(BluetoothRFCOMMChannelID)number delegate:bridge];
+    if (status != kIOReturnSuccess || !channel) Fail([NSString stringWithFormat:@"RFCOMM connection failed: 0x%x (channel %d)", status, number]);
+    if (![bridge attach:channel path:path]) Fail(@"Could not attach local byte stream");
+    puts("READY");
+    for (;;) RunCallbacks(0.1);
 }
 
 int blugit_macos_main(int argc, const char **argv) {
@@ -1111,97 +850,16 @@ int blugit_macos_main(int argc, const char **argv) {
         // Cancellation also applies while AppKit/TCC is still initializing.
         MonitorParent();
         __attribute__((objc_precise_lifetime)) CBCentralManager *power = WaitForBluetooth();
-        NSString *mode = @(argv[0]);
         NSString *address = IOBluetoothHostController.defaultController.addressAsString;
         if (!address) Fail(@"No local Bluetooth address");
-        if ([mode isEqualToString:@"discover"] && argc == 2) { DiscoverChannels(@(argv[1])); return 0; }
-        if ([mode isEqualToString:@"host"] && argc == 3) {
-            int requested = atoi(argv[2]);
-            if (requested < 0 || requested > 30) Fail(@"Invalid RFCOMM channel");
-            __attribute__((objc_precise_lifetime)) Listener *listener = [Listener new];
-            listener.path = @(argv[1]);
-            listener.existingChannels = [NSMutableSet new];
-            uint32_t used = UsedLocalChannels();
-            if (requested && (used & (UINT32_C(1) << requested))) {
-                Fail(@"Requested RFCOMM channel already has a local advertisement, including a retired service; omit --channel to choose an unused channel");
-            }
-            // The reservation namespace is independent of BLUGIT_HOME and the
-            // helper binary cache. Never unlink its files: an existing inode
-            // may still be locked by another process.
-            NSString *directory = [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/blugit/channels"] stringByAppendingPathComponent:address];
-            NSError *directoryError = nil;
-            if (![[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:&directoryError]) {
-                Fail([NSString stringWithFormat:@"Cannot create RFCOMM reservation directory: %@", directoryError.localizedDescription]);
-            }
-            BluetoothRFCOMMChannelID reserved = 0;
-            for (;;) {
-                int candidate = 0;
-                int reservation = ReserveChannel(directory.fileSystemRepresentation, requested, used, &candidate);
-                if (reservation < 0) {
-                    if (errno == EADDRINUSE) Fail(requested ? @"Requested RFCOMM channel is unavailable; omit --channel for automatic allocation" : @"No free RFCOMM channel is available");
-                    Fail([NSString stringWithFormat:@"Cannot reserve RFCOMM channel: %s", strerror(errno)]);
-                }
-                // A process may have published and exited since the first
-                // inventory. Recheck while holding this number's lock, so no
-                // cooperating blugit process can publish it in the gap.
-                used |= UsedLocalChannels();
-                if (used & (UINT32_C(1) << candidate)) {
-                    close(reservation);
-                    if (requested) Fail(@"Requested RFCOMM channel now has a local advertisement; omit --channel to choose an unused channel");
-                    continue;
-                }
-                IOBluetoothSDPUUID *token = UUIDValue(NSUUID.UUID.UUIDString);
-                IOBluetoothSDPServiceRecord *record = [IOBluetoothSDPServiceRecord publishedServiceRecordWithDictionary:ServiceRecord(candidate, token)];
-                if (RecordMatchesPublication(record, token, candidate)) {
-                    PublishedRecord = record;
-                    PublishedToken = token;
-                    PublishedChannel = reserved = (BluetoothRFCOMMChannelID)candidate;
-                    ChannelReservation = reservation;
-                    atexit(ReleaseReservation);
-                    break;
-                }
-                // A factory can return a pre-existing service. Never adopt or
-                // remove any return value that fails our complete identity.
-                fprintf(stderr, "blugit Bluetooth: publication identity mismatch channel=%d; returned record left untouched\n", candidate);
-                close(reservation);
-                Fail(@"Cannot verify the new RFCOMM publication; returned record left untouched");
-            }
-            if (!PublishedRecord) Fail(@"Cannot allocate a free RFCOMM channel");
-            listener.expected = reserved;
-            if (getenv("BLUGIT_BLUETOOTH_DIAGNOSTICS")) {
-                BluetoothSDPServiceRecordHandle handle = 0;
-                IOReturn status = [PublishedRecord getServiceRecordHandle:&handle];
-                uint64_t generation = ReadPublicationGeneration([PublishedRecord getAttributeDataElement:0x0200]);
-                fprintf(stderr, "blugit Bluetooth: published channel=%u record=0x%x generation=%llu status=0x%x token=%s\n", reserved, handle, (unsigned long long)generation, status, PublishedToken.description.UTF8String);
-            }
-            PublishedNotification = [IOBluetoothRFCOMMChannel registerForChannelOpenNotifications:listener selector:@selector(opened:channel:) withChannelID:reserved direction:kIOBluetoothUserNotificationChannelDirectionIncoming];
-            if (!PublishedNotification) { ReleaseService(); Fail(@"Cannot listen on allocated RFCOMM channel"); }
-            listener.registrationComplete = YES;
-            printf("READY\t%s\t%d\n", address.UTF8String, reserved);
-            for (;;) {
-                @autoreleasepool { [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]]; }
-                if (power.state != CBManagerStatePoweredOn) { ReleaseService(); Fail(@"Bluetooth stopped"); }
-            }
-        }
-        if ([mode isEqualToString:@"connect"] && argc == 4) {
-            Guest = YES; puts("POWER");
-            int number = atoi(argv[2]);
-            if (number < 1 || number > 30) Fail(@"A direct RFCOMM channel is required");
-            IOBluetoothDevice *device = [IOBluetoothDevice deviceWithAddressString:@(argv[1])];
-            if (!device) Fail(@"Invalid remote Bluetooth address");
-            IOReturn status = [device openConnection];
-            // This link is opened before any RFCOMM channel on the device.
-            if (status != kIOReturnSuccess) FailWithCode(FailureHostUnreachable, [NSString stringWithFormat:@"Baseband connection failed: 0x%x", status]);
-            Bridge *bridge = [Bridge new];
-            IOBluetoothRFCOMMChannel *channel = nil;
-            status = [device openRFCOMMChannelSync:&channel withChannelID:(BluetoothRFCOMMChannelID)number delegate:bridge];
-            if (status != kIOReturnSuccess || !channel) Fail([NSString stringWithFormat:@"RFCOMM connection failed: 0x%x (channel %d)", status, number]);
-            if (![bridge attach:channel path:@(argv[3])]) Fail(@"Could not attach local byte stream");
-            puts("READY");
-            for (;;) {
-                @autoreleasepool { [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]]; }
-            }
-        }
+        const char *mode = argv[0];
+        if (strcmp(mode, "discover") == 0 && argc == 2) { DiscoverChannels(@(argv[1])); return 0; }
+        if (strcmp(mode, "host") == 0 && argc == 3) ServeGuests(power, address, @(argv[1]), atoi(argv[2]));
+        if (strcmp(mode, "connect") == 0 && argc == 4) ConnectToHost(@(argv[1]), atoi(argv[2]), @(argv[3]));
         return 2;
     }
 }
+
+#ifdef BLUGIT_TEST_TRANSPORT
+#include "macos_fixtures.m"
+#endif
