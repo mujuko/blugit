@@ -307,6 +307,169 @@ async fn abort_stops_an_active_git_session_and_its_ssh_transport() -> Result<()>
     Ok(())
 }
 
+/// A radio link that keeps accepting output but has stopped delivering anything.
+struct Muted {
+    inner: tokio::io::DuplexStream,
+    muted: Arc<AtomicBool>,
+}
+impl AsyncRead for Muted {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.muted.load(Ordering::Acquire) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+impl AsyncWrite for Muted {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.muted.load(Ordering::Acquire) {
+            return Poll::Ready(Ok(buf.len()));
+        }
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Start Git over a link whose ends can be muted, then switch to virtual time.
+async fn idle_git_session(
+    f: &Fixture,
+) -> Result<(
+    Arc<AtomicBool>,
+    Session,
+    Channel<russh::client::Msg>,
+    watch::Sender<Shutdown>,
+    tokio::task::JoinHandle<Result<()>>,
+)> {
+    let muted = Arc::new(AtomicBool::new(false));
+    let (a, b) = tokio::io::duplex(65536);
+    let end = |inner| {
+        Box::new(Muted {
+            inner,
+            muted: muted.clone(),
+        })
+    };
+    let (a, b) = (end(a), end(b));
+    let (stop, shutdown) = watch::channel(Shutdown::Running);
+    let (host, share) = (f.host.clone(), f.share.clone());
+    let task = tokio::spawn(async move { serve(a, &host, share, shutdown).await });
+    let session = connect(b, &f.guest, &f.endpoint).await?;
+    let mut channel = session.exec("git-upload-pack").await?;
+    // The advertisement has arrived; Git now waits for the guest's request.
+    ensure!(
+        matches!(channel.wait().await, Some(ChannelMsg::Data { .. })),
+        "no Git advertisement"
+    );
+    tokio::time::pause();
+    Ok((muted, session, channel, stop, task))
+}
+
+/// Move virtual time forward without relying on an idle runtime: on Windows the
+/// pending read from the Git child blocks a worker and stops automatic advance.
+fn run_clock() -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async {
+        loop {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            // Let both SSH loops exchange their messages before time moves again.
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_silent_link_ends_git_on_both_sides_within_five_minutes() -> Result<()> {
+    let f = Fixture::new()?;
+    let (muted, session, mut channel, _stop, task) = idle_git_session(&f).await?;
+    muted.store(true, Ordering::Release);
+    let start = tokio::time::Instant::now();
+    let clock = run_clock();
+    while channel.wait().await.is_some() {}
+    let ended = task.await?.err().context("host kept waiting")?;
+    let elapsed = start.elapsed();
+    clock.abort();
+    tokio::time::resume();
+    let reason = session.explain(anyhow::anyhow!("SSH disconnected")).await;
+    ensure!(
+        format!("{reason:#}").contains("the host stopped responding for 5 minutes"),
+        "{reason:#}"
+    );
+    let ended = format!("{ended:#}");
+    ensure!(
+        ended.contains("stopped responding") || ended.contains("SSH disconnected"),
+        "{ended}"
+    );
+    ensure!(
+        elapsed >= Duration::from_secs(300) && elapsed <= Duration::from_secs(310),
+        "{elapsed:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_quiet_but_healthy_link_is_never_closed() -> Result<()> {
+    let f = Fixture::new()?;
+    let (_muted, session, mut channel, _stop, task) = idle_git_session(&f).await?;
+    // For example, a receive hook that runs for an hour.
+    let clock = run_clock();
+    ensure!(
+        timeout(Duration::from_secs(3600), async {
+            while let Some(message) = channel.wait().await {
+                assert!(matches!(message, ChannelMsg::Data { .. }), "{message:?}");
+            }
+        })
+        .await
+        .is_err(),
+        "a healthy session ended"
+    );
+    ensure!(!task.is_finished(), "host closed a healthy session");
+    clock.abort();
+    tokio::time::resume();
+    complete(channel, session).await?;
+    timeout(Duration::from_secs(2), task).await???;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_output_fails_only_when_it_makes_no_progress_at_all() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (a, mut slow) = tokio::io::duplex(16);
+    let (mut stream, _cancel) = CancelStream::wrap(Box::new(a));
+    let start = tokio::time::Instant::now();
+    let reader = async {
+        for _ in 0..4 {
+            tokio::time::sleep(STALL_TIMEOUT - Duration::from_secs(1)).await;
+            slow.read_exact(&mut [0; 16]).await?;
+        }
+        Ok::<_, std::io::Error>(slow)
+    };
+    let (written, slow) = tokio::join!(stream.write_all(&[7; 80]), reader);
+    written?;
+    let _slow = slow?;
+    assert!(start.elapsed() > STALL_TIMEOUT * 3);
+    let start = tokio::time::Instant::now();
+    let error = stream.write_all(&[7]).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(start.elapsed(), STALL_TIMEOUT);
+    Ok(())
+}
+
 #[tokio::test]
 async fn premature_channel_close_cancels_git_without_waiting_for_more_input() -> Result<()> {
     let f = Fixture::new()?;

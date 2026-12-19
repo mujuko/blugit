@@ -117,9 +117,13 @@ async fn transfer(name: &Alias, service: &str) -> Result<u8> {
         bail!("SSH disconnected before Git completed")
     };
     tokio::pin!(outgoing, incoming);
-    let status = tokio::select! {
-        result = &mut outgoing => { result?; unreachable!() },
-        result = &mut incoming => result?,
+    let result = tokio::select! {
+        result = &mut outgoing => result.map(|()| unreachable!()),
+        result = &mut incoming => result,
+    };
+    let status = match result {
+        Ok(status) => status,
+        Err(error) => return Err(session.explain(error).await),
     };
     session.finish().await?;
     Ok(u8::from(status != 0))

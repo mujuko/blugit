@@ -82,6 +82,7 @@ blugit のメッセージは英語で表示されます。表示されたメッ�
 | `still connecting to the host`<br>`still looking for the registered repository` | 接続に時間がかかっているだけで、エラーではありません。そのままお待ちください |
 | `the host did not answer` | ホストの PC が応答しません。電源と Bluetooth が入っていて、近くにあるか確かめてください |
 | `the host refused this channel` | ホストの PC には届きましたが、その接続口では共有していません。ホストが `blugit host` を実行しているか、接続コードが新しいものか確かめてください |
+| `the host stopped responding for 5 minutes` | 通信が途中で止まったため終了しました。PC を近づけ、ホストが共有中かを確かめて、同じ Git の操作をやり直してください |
 | `connected, but could not save the host's new channel` | 操作は成功しています。新しい接続口の番号を保存できなかったので、次の接続でも探し直します。続くようなら、保存先に書き込めるか確かめてください |
 | `SSH public key authentication refused` | 登録が無効です。[clone や push を断られる](#clone-や-push-を断られる)を見てください |
 | `repository not registered; run blugit join first` | その登録名は、このPCに登録されていません |

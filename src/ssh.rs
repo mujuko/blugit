@@ -30,6 +30,12 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+// A radio link can fall silent without reporting an error. Both sides answer
+// keepalives even while Git is busy, so five minutes without any data is final.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
+const KEEPALIVE_MAX: usize = 4;
+/// russh cannot send keepalives while a write is blocked; bound that separately.
+const STALL_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[cfg(test)]
 mod tests;
@@ -39,12 +45,19 @@ mod tests;
 struct CancelStream {
     inner: Connection,
     cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
+    /// Runs only while output is blocked.
+    stall: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 impl CancelStream {
     fn wrap(inner: Connection) -> (Self, DropGuard) {
         let token = CancellationToken::new();
         let cancelled = Box::pin(token.clone().cancelled_owned());
-        (Self { inner, cancelled }, token.drop_guard())
+        let stream = Self {
+            inner,
+            cancelled,
+            stall: None,
+        };
+        (stream, token.drop_guard())
     }
     fn check(&mut self, cx: &mut TaskContext<'_>) -> std::io::Result<()> {
         if self.cancelled.as_mut().poll(cx).is_ready() {
@@ -54,6 +67,25 @@ impl CancelStream {
             ));
         }
         Ok(())
+    }
+    fn progress<T>(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        result: Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        if result.is_ready() {
+            self.stall = None;
+            return result;
+        }
+        let stall = self
+            .stall
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(STALL_TIMEOUT)));
+        stall.as_mut().poll(cx).map(|()| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the connection stopped accepting data",
+            ))
+        })
     }
 }
 impl AsyncRead for CancelStream {
@@ -73,11 +105,13 @@ impl AsyncWrite for CancelStream {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         self.check(cx)?;
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.progress(cx, result)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
         self.check(cx)?;
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let result = Pin::new(&mut self.inner).poll_flush(cx);
+        self.progress(cx, result)
     }
     fn poll_shutdown(
         mut self: Pin<&mut Self>,
@@ -85,6 +119,24 @@ impl AsyncWrite for CancelStream {
     ) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
+}
+
+fn is_silence(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<russh::Error>() {
+        Some(russh::Error::KeepaliveTimeout) => true,
+        Some(russh::Error::IO(io)) => io.kind() == std::io::ErrorKind::TimedOut,
+        _ => false,
+    }
+}
+/// Name the peer that went silent instead of the library's internal timeout.
+fn explain_silence(error: anyhow::Error, peer: &str) -> anyhow::Error {
+    if !is_silence(&error) {
+        return error;
+    }
+    error.context(format!(
+        "the {peer} stopped responding for {} minutes",
+        STALL_TIMEOUT.as_secs() / 60
+    ))
 }
 
 fn public_bytes(key: &PublicKey) -> Option<[u8; 32]> {
@@ -155,6 +207,14 @@ impl Session {
         .context("SSH Git exec timed out")?
     }
 
+    /// Git only notices that its stream ended. Prefer the reason, when known.
+    pub async fn explain(self, symptom: anyhow::Error) -> anyhow::Error {
+        match tokio::time::timeout(Duration::from_secs(1), self.handle).await {
+            Ok(Err(reason)) if is_silence(&reason) => explain_silence(reason, "host"),
+            _ => symptom,
+        }
+    }
+
     /// Confirm the close reply reached the host before dropping a buffered radio
     /// bridge. A standard SSH keepalive round trip replaces the custom ACK frames.
     pub async fn finish(self) -> Result<()> {
@@ -200,6 +260,8 @@ pub async fn connect(stream: Connection, device: &Device, endpoint: &Endpoint) -
     tokio::time::timeout(SETUP_TIMEOUT, async {
         let config = russh::client::Config {
             inactivity_timeout: None,
+            keepalive_interval: Some(KEEPALIVE_INTERVAL),
+            keepalive_max: KEEPALIVE_MAX,
             ..Default::default()
         };
         let mut handle =
@@ -434,6 +496,8 @@ pub async fn serve(
         auth_rejection_time: Duration::from_millis(250),
         max_auth_attempts: 3,
         inactivity_timeout: None,
+        keepalive_interval: Some(KEEPALIVE_INTERVAL),
+        keepalive_max: KEEPALIVE_MAX,
         ..Default::default()
     };
     let active = Arc::new(AtomicBool::new(false));
@@ -451,6 +515,11 @@ pub async fn serve(
     let running = tokio::select! {
         _ = shutdown.changed() => return Ok(()),
         result = tokio::time::timeout(SETUP_TIMEOUT, russh::server::run_stream(Arc::new(config), stream, handler)) => result.context("SSH identification timed out")??,
+    };
+    let running = async {
+        running
+            .await
+            .map_err(|error| explain_silence(error, "guest"))
     };
     tokio::pin!(running);
     let deadline = tokio::time::sleep(SETUP_TIMEOUT);
