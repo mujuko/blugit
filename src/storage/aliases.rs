@@ -1,9 +1,9 @@
 //! Local Git names are durable bindings to a repository, not discovery names.
-use super::{FileLock, atomic};
+use super::{FileLock, TrustStore, atomic};
 use crate::endpoint::Endpoint;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{fmt, path::PathBuf, str::FromStr};
+use std::{fmt, fs, path::PathBuf, str::FromStr};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -55,6 +55,22 @@ struct Record {
     name: Alias,
     endpoint: Endpoint,
 }
+#[derive(Debug, Default)]
+pub struct Names {
+    pub registered: Vec<(Alias, Endpoint)>,
+    /// Names whose record cannot be read. They can still be forgotten.
+    pub damaged: Vec<(Alias, anyhow::Error)>,
+}
+/// What happened to the pinned host key when its name was forgotten.
+#[derive(Debug, Eq, PartialEq)]
+pub enum HostKey {
+    Removed,
+    /// These other names still rely on it.
+    InUse(Vec<Alias>),
+    /// The name's own record was damaged, so its host is not known.
+    Unknown,
+}
+
 pub struct AliasStore {
     root: PathBuf,
 }
@@ -75,6 +91,74 @@ impl AliasStore {
         );
         Ok(Some(record.endpoint))
     }
+    pub fn list(&self) -> Result<Names> {
+        let entries = match fs::read_dir(self.root.join("aliases")) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Names::default()),
+            Err(e) => return Err(e).context("read registered names"),
+        };
+        let mut names = Names::default();
+        for entry in entries {
+            let file = entry?.file_name();
+            let Some(Ok(name)) = file
+                .to_str()
+                .and_then(|file| file.strip_prefix("alias-")?.strip_suffix(".json"))
+                .map(str::parse::<Alias>)
+            else {
+                continue; // Lock files and unrelated files are not names.
+            };
+            match self.resolve(&name) {
+                Ok(Some(endpoint)) => names.registered.push((name, endpoint)),
+                Ok(None) => {}
+                Err(error) => names.damaged.push((name, error)),
+            }
+        }
+        names.registered.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+        names.damaged.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+        Ok(names)
+    }
+    /// Names registered to the same repository of the same host.
+    pub(crate) fn names_for(&self, endpoint: &Endpoint) -> Result<Vec<Alias>> {
+        Ok(self
+            .list()?
+            .registered
+            .into_iter()
+            .filter(|(_, e)| e.address == endpoint.address && e.share == endpoint.share)
+            .map(|(name, _)| name)
+            .collect())
+    }
+    /// Remove a name, and the host key pinned for it unless another name needs it.
+    pub fn forget(&self, name: &Alias) -> Result<HostKey> {
+        let path = self.path(name);
+        ensure!(
+            path.exists(),
+            "name {name} is not registered on this device; blugit list shows the registered names"
+        );
+        let _lock = self.lock(name)?;
+        let host_key = match self.resolve(name) {
+            Ok(Some(endpoint)) => {
+                let mut others = self.names_for(&endpoint)?;
+                others.retain(|other| other != name);
+                if others.is_empty() {
+                    // Key first: if removing the name then fails, forget can be repeated.
+                    TrustStore::new(self.root.clone()).remove(&endpoint)?;
+                    HostKey::Removed
+                } else {
+                    HostKey::InUse(others)
+                }
+            }
+            _ => HostKey::Unknown,
+        };
+        fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+        Ok(host_key)
+    }
+    // The lock file stays behind: removing it could split the lock in two.
+    fn lock(&self, name: &Alias) -> Result<FileLock> {
+        FileLock::acquire(
+            &self.root.join("aliases").join(format!("alias-{name}.lock")),
+            false,
+        )
+    }
     pub(crate) fn refresh_contact(
         &self,
         name: &Alias,
@@ -94,10 +178,7 @@ impl AliasStore {
         reservation.save(authenticated)
     }
     pub(crate) fn reserve(&self, name: &Alias) -> Result<Reservation> {
-        let lock = FileLock::acquire(
-            &self.root.join("aliases").join(format!("alias-{name}.lock")),
-            false,
-        )?;
+        let lock = self.lock(name)?;
         let previous = self.resolve(name)?;
         Ok(Reservation {
             path: self.path(name),
@@ -118,8 +199,8 @@ impl Reservation {
         if let Some(previous) = &self.previous {
             ensure!(
                 previous.address == endpoint.address && previous.share == endpoint.share,
-                "name {} is already bound to another repository; choose a different name",
-                self.name
+                "name {name} is already bound to another repository; choose a different name, or run blugit forget {name} to reuse it",
+                name = self.name
             );
         }
         atomic::write(
@@ -189,6 +270,61 @@ mod tests {
         assert!(store.resolve(&other)?.is_none());
         // Prefixing filenames makes even Windows device names safe.
         store.reserve(&"con".parse()?)?.save(&endpoint)?;
+        Ok(())
+    }
+    #[test]
+    fn forgetting_a_name_releases_it_and_drops_only_an_unused_host_key() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = AliasStore::new(dir.path().into());
+        let trust = TrustStore::new(dir.path().into());
+        assert!(store.list()?.registered.is_empty());
+        let [demo, second, broken]: [Alias; 3] =
+            ["demo".parse()?, "second".parse()?, "broken".parse()?];
+        assert!(store.forget(&demo).is_err());
+        assert!(!dir.path().join("aliases").exists());
+        let endpoint = Endpoint {
+            address: "AA:BB:CC:DD:EE:FF".parse()?,
+            channel: Channel::try_from(7)?,
+            share: ShareId::generate(),
+        };
+        let mut host = crate::model::Peer {
+            name: "Host".into(),
+            key: [1; 32],
+            ssh_key: [2; 32],
+        };
+        trust.pin(&endpoint, &host)?;
+        store.reserve(&demo)?.save(&endpoint)?;
+        // The same repository reached on another channel still shares one host key.
+        let mut moved = endpoint.clone();
+        moved.channel = Channel::try_from(9)?;
+        store.reserve(&second)?.save(&moved)?;
+        fs::write(store.path(&broken), b"{")?;
+        let names = store.list()?;
+        assert_eq!(
+            names.registered,
+            [(demo.clone(), endpoint.clone()), (second.clone(), moved)]
+        );
+        assert_eq!(names.damaged[0].0, broken);
+        host.key = [9; 32];
+        let error = trust.check_keys(&endpoint, &host).unwrap_err().to_string();
+        assert!(
+            error.contains("blugit forget demo, blugit forget second"),
+            "{error}"
+        );
+        let reservation = store.reserve(&demo)?;
+        assert!(store.forget(&demo).is_err(), "name is being registered");
+        drop(reservation);
+        assert_eq!(store.forget(&demo)?, HostKey::InUse(vec![second.clone()]));
+        assert!(store.resolve(&demo)?.is_none());
+        assert!(trust.host(&endpoint)?.is_some());
+        assert_eq!(store.forget(&broken)?, HostKey::Unknown);
+        assert!(trust.host(&endpoint)?.is_some());
+        assert_eq!(store.forget(&second)?, HostKey::Removed);
+        trust.check_keys(&endpoint, &host)?;
+        // The released name accepts a different repository.
+        let mut other = endpoint;
+        other.share = ShareId::generate();
+        store.reserve(&demo)?.save(&other)?;
         Ok(())
     }
     #[test]

@@ -83,7 +83,7 @@ pub async fn enroll(
     if let Some(previous) = &reservation.previous {
         anyhow::ensure!(
             previous.address == contact.address,
-            "name {name} is already bound to another host; choose a different name"
+            "name {name} is already bound to another host; choose a different name, or run blugit forget {name} to reuse it"
         );
     }
     let stream = dial_with_retry(|| platform::connect(&contact))
@@ -96,7 +96,15 @@ pub async fn enroll(
         reservation.previous.as_ref().map(|e| e.share),
         waiting,
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        if error.is::<protocol::WrongShare>() {
+            return error.context(format!(
+                "name {name} is registered to another repository of this host; choose a different name, or run blugit forget {name} to reuse it"
+            ));
+        }
+        error
+    })?;
     reservation
         .save(&endpoint)
         .context("device registered, but saving the local name failed; run join again")?;

@@ -99,7 +99,7 @@ impl russh::client::Handler for Client {
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool> {
         ensure!(
             key.certificate().is_none() && public_bytes(&key.public_key()) == Some(self.host_key),
-            "host key changed; verify the host and its saved identity"
+            "host key changed; ask the host in person. Only if it was reset, run blugit forget with this name and join again"
         );
         Ok(true)
     }

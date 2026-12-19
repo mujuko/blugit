@@ -6,6 +6,8 @@
 |---|---|---|
 | `blugit host <bareリポジトリ> [--channel <番号>]` | <Role who="host" /> | リポジトリの共有を始める。Ctrl+Cで停止 |
 | `blugit join <接続コード> <登録名>` | <Role who="guest" /> | ホストに端末を登録し、登録名で接続先を保存する |
+| `blugit list` | <Role who="guest" /> | 登録済みの登録名とホストを一覧する |
+| `blugit forget <登録名>` | <Role who="guest" /> | 登録名と、保存したホストの鍵をこのPCから削除する |
 | `blugit peers <bareリポジトリ>` | <Role who="host" /> | 登録済みの端末を一覧する |
 | `blugit revoke <bareリポジトリ> <端末ID>` | <Role who="host" /> | 端末のアクセス許可を取り消す |
 | `blugit device [--name <端末名>]` | 両方 | この端末の名前・ID・保存先を表示する。`--name` で名前を変更 |
@@ -38,6 +40,28 @@ Ctrl+C を1回押すと、実行中の転送が終わるのを待ってから止
 />
 
 ゲストは `Waiting for approval` の表示が出たらそのまま待ちます。ホストが申請した相手を確認し、`y` を入力して Enter を押すと登録が進みます。→ [講座：登録を申請する](/guide/#join)
+
+## blugit list
+
+<AnnotatedCommand
+  who="guest"
+  command="blugit list"
+/>
+
+1行に1つずつ、`blugit://登録名` とホストの端末名・IDを表示します。
+
+## blugit forget
+
+<AnnotatedCommand
+  who="guest"
+  command="blugit forget {<登録名>}"
+  :notes="[
+    ['登録名', '削除する登録名です。blugit list で確かめられます'],
+  ]"
+/>
+
+このPCに保存した登録名とホストの鍵を削除します。同じ登録名を別のリポジトリに使いたいときや、ホストの鍵が作り直されたときに使います。
+作業フォルダは消えません。同じ登録名で `blugit join` し直せば、そのまま使えます。ホスト側の許可は残るので、取り消すときはホストで `blugit revoke` を実行します。
 
 ## blugit peers
 

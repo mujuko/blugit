@@ -7,7 +7,7 @@ use crate::{
     platform,
     protocol::{APPROVAL_TIMEOUT, EnrollmentNotice, Notify},
     server::{self, Host, Shutdown},
-    storage::{Alias, Device, FileLock, ShareStore},
+    storage::{Alias, AliasStore, Device, FileLock, HostKey, ShareStore, TrustStore},
 };
 use anstyle::{AnsiColor, Effects, Style};
 use anyhow::{Context, Result};
@@ -51,6 +51,10 @@ enum Command {
         /// Local name used by git clone blugit://NAME
         name: Alias,
     },
+    /// List the names registered on this device with join
+    List,
+    /// Remove a registered name from this device; the host keeps its record of this device
+    Forget { name: Alias },
     /// Show this device's identity, or change its display name
     Device {
         #[arg(long)]
@@ -335,6 +339,44 @@ async fn execute(command: Command, root: PathBuf) -> Result<()> {
             }
             anstream::println!("  {BOLD}git clone {}{BOLD:#}", name.url());
         }
+        Command::List => {
+            let names = AliasStore::new(root.clone()).list()?;
+            if names.registered.is_empty() && names.damaged.is_empty() {
+                println!("No registered names. Register with blugit join CODE NAME.");
+            }
+            let trust = TrustStore::new(root);
+            for (name, endpoint) in names.registered {
+                let host = match trust.host(&endpoint) {
+                    Ok(Some(host)) => format!("{} [{}]", host.name, host.short_id()),
+                    _ => format!("host key missing; run blugit forget {name} and join again"),
+                };
+                println!("{}\t{host}", name.url());
+            }
+            for (name, error) in names.damaged {
+                anstream::eprintln!(
+                    "{ATTENTION}!{ATTENTION:#} Cannot read the record of {name}: {error:#}\
+                     \n  Run blugit forget {name}, then register it again."
+                );
+            }
+        }
+        Command::Forget { name } => {
+            match AliasStore::new(root).forget(&name)? {
+                HostKey::Removed => println!("Forgot {name} and its saved host key."),
+                HostKey::InUse(names) => {
+                    let names: Vec<_> = names.iter().map(Alias::to_string).collect();
+                    println!(
+                        "Forgot {name}. Its saved host key is kept for {}.",
+                        names.join(", ")
+                    );
+                }
+                HostKey::Unknown => {
+                    println!("Forgot {name}. Its record was damaged, so no host key was removed.")
+                }
+            }
+            println!(
+                "The host still allows this device until it runs blugit revoke. To use the repository again, run blugit join."
+            );
+        }
         Command::Peers { repository } => {
             let share = ShareStore::load(root, &repository)?;
             let members = share.members()?;
@@ -459,6 +501,9 @@ mod tests {
             matches!(specified.command, Command::Host { channel: Some(c), .. } if c.get() == 8)
         );
         assert!(Cli::try_parse_from(["blugit", "host", "demo.git", "--channel", "0"]).is_err());
+        assert!(Cli::try_parse_from(["blugit", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["blugit", "forget", "demo"]).is_ok());
+        assert!(Cli::try_parse_from(["blugit", "forget"]).is_err());
         for command in ["spike", "discover", "devices", "team"] {
             assert!(Cli::try_parse_from(["blugit", command]).is_err());
         }

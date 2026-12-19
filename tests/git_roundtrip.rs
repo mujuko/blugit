@@ -241,6 +241,14 @@ impl Harness {
         );
         output.stdout
     }
+    fn guest_cli(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_blugit"))
+            .arg("--state-dir")
+            .arg(&self.guest_state)
+            .args(args)
+            .output()
+            .unwrap()
+    }
     fn host_cli(&self, args: &[&OsStr]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_blugit"))
             .arg("--state-dir")
@@ -383,6 +391,45 @@ fn existing_name_keeps_its_repository_when_host_switches_shares() {
     );
     assert!(!wrong.status.success());
     assert!(String::from_utf8_lossy(&wrong.stderr).contains("share ID does not match"));
+}
+
+#[test]
+fn forgetting_a_name_recovers_from_a_reset_host_and_a_replaced_repository() {
+    let mut h = Harness::new();
+    h.join();
+    h.ok(&h.root, &["clone", "blugit://demo", "work"]);
+    let listed = h.guest_cli(&["list"]);
+    assert!(String::from_utf8_lossy(&listed.stdout).starts_with("blugit://demo\t"));
+    // The host lost its keys, but the repository keeps its share ID.
+    h.host.stop();
+    h.host = RunningHost::start(&h.repository, &h.root.join("reset host state"));
+    for name in ["demo", "another-name"] {
+        let refused = h.request(&h.host, name).wait_with_output().unwrap();
+        let errors = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(!refused.status.success());
+        assert!(errors.contains("host key changed"), "{errors}");
+        assert!(errors.contains("run blugit forget demo"), "{errors}");
+    }
+    assert!(h.guest_cli(&["forget", "Demo"]).status.success());
+    assert!(!h.guest_cli(&["forget", "demo"]).status.success());
+    let listed = h.guest_cli(&["list"]);
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("No registered names"));
+    h.join();
+    // The existing clone keeps its origin.
+    h.ok(&h.root.join("work"), &["fetch"]);
+
+    // The host now shares a new repository under the name the guest wants to keep.
+    h.host.stop();
+    let replacement = h.root.join("replacement.git");
+    Harness::init_bare(&replacement);
+    h.host = RunningHost::start(&replacement, &h.root.join("reset host state"));
+    let refused = h.request(&h.host, "demo").wait_with_output().unwrap();
+    let errors = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(!refused.status.success());
+    assert!(errors.contains("run blugit forget demo"), "{errors}");
+    assert!(h.guest_cli(&["forget", "demo"]).status.success());
+    h.join();
+    h.ok(&h.root, &["clone", "blugit://demo", "replacement work"]);
 }
 
 #[test]

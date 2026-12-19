@@ -33,6 +33,16 @@ pub struct EnrollmentNotice {
 }
 pub type Notify = Arc<dyn Fn(EnrollmentNotice) + Send + Sync>;
 
+/// Refusal of a registration for a repository other than the one being hosted.
+#[derive(Debug)]
+pub struct WrongShare;
+const WRONG_SHARE: &str = "share ID does not match the hosted repository";
+impl std::fmt::Display for WrongShare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "host refused the request: {WRONG_SHARE}")
+    }
+}
+
 pub struct Server {
     device: Device,
     share: ShareStore,
@@ -60,7 +70,7 @@ impl Server {
         .context("initial registration request timed out")??;
         request.peer.validate()?;
         if request.share.is_some_and(|id| id != self.share.id()) {
-            reject(&mut stream, "share ID does not match the hosted repository").await?;
+            reject(&mut stream, WRONG_SHARE).await?;
             bail!("wrong repository requested");
         }
         let Ok(_slot) = self.slot.try_acquire() else {
@@ -165,6 +175,9 @@ async fn reply(stream: &mut Connection, expected_share: Option<ShareId>) -> Resu
                 "host replied with a different repository ID"
             );
             Ok(reply)
+        }
+        Response::Rejected { reason } if reason == WRONG_SHARE => {
+            Err(anyhow::Error::msg(WrongShare))
         }
         Response::Rejected { reason } => bail!("host refused the request: {reason:?}"),
     }

@@ -408,6 +408,7 @@ clone と pull は `fetch` と表示されます。push が受け入れられた
 - 同じ登録名にしておけば、どのPCでも `blugit://demo` で使える
 - ホストが同時に共有できるリポジトリは1つだけ
 - 別のリポジトリには、**別の登録名**で `blugit join` する（例：`demo2`）
+- ゲストは `blugit list` で登録名を一覧し、`blugit forget 登録名` で削除できる
 
 </Slide>
 
@@ -448,6 +449,8 @@ clone と pull は `fetch` と表示されます。push が受け入れられた
 | `blugit host <bareリポジトリ>` | <Role who="host" /> | 共有を始める。Ctrl+C で止める |
 | `blugit join <接続コード> <登録名>` | <Role who="guest" /> | ホストに登録する（初回だけ） |
 | `git clone blugit://<登録名>` | <Role who="guest" /> | 登録したホストから clone する |
+| `blugit list` | <Role who="guest" /> | 登録名とホストを一覧する |
+| `blugit forget <登録名>` | <Role who="guest" /> | 登録名をこのPCから削除する |
 | `blugit peers <bareリポジトリ>` | <Role who="host" /> | 登録した端末を一覧する |
 | `blugit revoke <bareリポジトリ> <端末ID>` | <Role who="host" /> | 端末のアクセスを取り消す |
 

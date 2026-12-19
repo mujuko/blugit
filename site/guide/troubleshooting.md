@@ -50,8 +50,9 @@ blugit のメッセージは英語で表示されます。表示されたメッ�
 | `connection code must be 12 letters/digits, optionally XXXX-XXXX-XXXX` | 接続コードの文字数が違います。12文字（ハイフンを入れるなら14文字）で入力してください |
 | `invalid character in connection code` | 接続コードに使えない文字が入っています。全角になっていないか確かめてください |
 | `name must be 1..32 ASCII letters/digits, hyphens or underscores, starting with a letter/digit` | 登録名のルール違反です。英数字・`-`・`_` で32文字まで、先頭は英数字にしてください |
-| `name … is already bound to another host; choose a different name` | その登録名は、別のホストの登録ですでに使っています。別の名前にしてください |
-| `name … is already bound to another repository; choose a different name` | その登録名は、別のリポジトリの登録ですでに使っています。別の名前にしてください |
+| `name … is already bound to another host` | その登録名は、別のホストの登録ですでに使っています。別の名前にするか、`blugit forget` で前の登録を削除してください |
+| `name … is already bound to another repository`<br>`name … is registered to another repository of this host` | その登録名は、別のリポジトリの登録ですでに使っています。別の名前にするか、`blugit forget` で前の登録を削除してください |
+| `Cannot read the record of …` | その登録名の記録が壊れています。`blugit forget` で削除してから、`blugit join` し直してください |
 
 ### 登録の承認
 
@@ -60,7 +61,7 @@ blugit のメッセージは英語で表示されます。表示されたメッ�
 | `host declined registration` | ホストが登録を拒否したか、入力できない状態です。ホストに確認してください |
 | `host approval expired` | 承認を待つ間に180秒が過ぎました。もう一度申請してください |
 | `another registration is pending` | ほかの申請が終わってから申請してください |
-| `host key changed` | 保存済みの鍵と異なります。接続を中止し、ホストに端末や設定の変更があったか確認してください |
+| `host key changed` | ホストの鍵が、登録したときと変わっています。OSの入れ直しなどで鍵が作り直されたのか、必ずホスト本人に確かめてください。心当たりがあれば、`blugit forget` で登録名を削除してから `blugit join` し直します。なければ接続を中止してください |
 
 ### 共有・接続
 

@@ -1,8 +1,8 @@
-use super::{FileLock, atomic};
+use super::{AliasStore, FileLock, atomic};
 use crate::{endpoint::Endpoint, model::Peer};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{fs, path::PathBuf};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,13 +38,37 @@ impl TrustStore {
         Ok(Some(record.host))
     }
     pub(crate) fn check_keys(&self, e: &Endpoint, host: &Peer) -> Result<()> {
-        if let Some(known) = self.host(e)? {
-            ensure!(
-                known.key == host.key && known.ssh_key == host.ssh_key,
-                "host key changed; registration unchanged"
-            );
+        let Some(known) = self.host(e)? else {
+            return Ok(());
+        };
+        if known.key == host.key && known.ssh_key == host.ssh_key {
+            return Ok(());
         }
-        Ok(())
+        let names = AliasStore::new(self.root.clone())
+            .names_for(e)
+            .unwrap_or_default();
+        let remedy = if names.is_empty() {
+            format!("delete {}", self.path(e).display())
+        } else {
+            let commands: Vec<_> = names
+                .iter()
+                .map(|name| format!("blugit forget {name}"))
+                .collect();
+            format!("run {}", commands.join(", "))
+        };
+        bail!(
+            "host key changed; registration unchanged. Ask the host in person; only if it was reset, {remedy} and join again"
+        )
+    }
+    pub(crate) fn remove(&self, e: &Endpoint) -> Result<()> {
+        let path = self.path(e);
+        let _lock = FileLock::acquire(&path.with_extension("lock"), true)?;
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(error).with_context(|| format!("remove {}", path.display()))
+            }
+            _ => Ok(()),
+        }
     }
     pub(crate) fn pin(&self, e: &Endpoint, host: &Peer) -> Result<()> {
         host.validate()?;
