@@ -188,9 +188,15 @@ impl Harness {
         child.wait_with_output().unwrap()
     }
     fn request(&self, host: &RunningHost, name: &str) -> Child {
-        Command::new(env!("CARGO_BIN_EXE_blugit"))
+        Self::request_command(&self.guest_state, host, name)
+            .spawn()
+            .unwrap()
+    }
+    fn request_command(state: &Path, host: &RunningHost, name: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_blugit"));
+        command
             .arg("--state-dir")
-            .arg(&self.guest_state)
+            .arg(state)
             .arg("join")
             .arg(&host.code)
             .arg(name)
@@ -198,11 +204,13 @@ impl Harness {
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
+            .stderr(Stdio::piped());
+        command
     }
     fn git(&self, cwd: &Path, args: &[&OsStr]) -> Output {
+        self.git_command(cwd, args).output().unwrap()
+    }
+    fn git_command(&self, cwd: &Path, args: &[&OsStr]) -> Command {
         let mut c = Command::new("git");
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("GIT_") {
@@ -233,7 +241,7 @@ impl Harness {
                 c.env_remove("BLUGIT_TEST_ROUTES");
             }
         }
-        c.output().unwrap()
+        c
     }
     fn ok(&self, cwd: &Path, args: &[&str]) -> Vec<u8> {
         let args: Vec<_> = args.iter().map(OsStr::new).collect();
@@ -320,7 +328,11 @@ fn approval_is_scoped_to_one_connection_and_eof_denies() {
         .prompts
         .recv_timeout(Duration::from_secs(10))
         .unwrap();
-    let other = h.request(&h.host, "other").wait_with_output().unwrap();
+    // Another device: requests from the same one would take turns.
+    let other = h.root.join("other guest state");
+    let other = Harness::request_command(&other, &h.host, "other")
+        .output()
+        .unwrap();
     assert!(!other.status.success());
     assert!(String::from_utf8_lossy(&other.stderr).contains("another registration is pending"));
     drop(h.host.input.lock().unwrap().take());
@@ -752,6 +764,46 @@ fn hosts_that_never_advertise_are_dialed_without_asking_for_their_channel() {
     h.adverts = "[7]";
     h.ok(&work, &["fetch"]);
     assert_eq!(channel(&h), 7);
+}
+
+#[test]
+fn operations_with_one_host_take_turns_instead_of_failing() {
+    let h = Harness::new();
+    h.join();
+    h.ok(&h.root, &["clone", "blugit://demo", "work"]);
+    let work = h.root.join("work");
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(h.guest_state.join("turns/aabbccddeeff.lock"))
+        .unwrap();
+    let fetch = || h.git_command(&work, &[OsStr::new("fetch")]);
+    let join = || Harness::request_command(&h.guest_state, &h.host, "second-name");
+    for mut command in [fetch(), join()] {
+        h.host.log.lock().unwrap().clear();
+        fs2::FileExt::lock_exclusive(&lock).unwrap();
+        let mut waiting = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut errors = BufReader::new(waiting.stderr.take().unwrap());
+        let mut line = String::new();
+        errors.read_line(&mut line).unwrap();
+        assert!(line.contains("waiting for another"), "{line}");
+        assert!(waiting.try_wait().unwrap().is_none());
+        assert!(h.host.log.lock().unwrap().is_empty(), "did not wait");
+        fs2::FileExt::unlock(&lock).unwrap();
+        assert!(waiting.wait().unwrap().success());
+    }
+    // Processes that really overlap all succeed.
+    let running: Vec<_> = (0..4)
+        .map(|_| fetch().stderr(Stdio::null()).spawn().unwrap())
+        .collect();
+    for mut fetch in running {
+        assert!(fetch.wait().unwrap().success());
+    }
 }
 
 #[test]

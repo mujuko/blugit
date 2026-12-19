@@ -60,7 +60,7 @@ pub fn write_in_existing_directory(path: &Path, value: &impl Serialize) -> Resul
 
 pub struct FileLock(File);
 impl FileLock {
-    pub fn acquire(path: &Path, wait: bool) -> Result<Self> {
+    fn open(path: &Path) -> Result<File> {
         private_dir(path.parent().context("lock file has no parent")?)?;
         let file = OpenOptions::new()
             .create(true)
@@ -73,6 +73,19 @@ impl FileLock {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
+        Ok(file)
+    }
+    /// `None` while another process holds the lock.
+    pub fn try_acquire(path: &Path) -> Result<Option<Self>> {
+        let file = Self::open(path)?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("lock {}", path.display())),
+        }
+    }
+    pub fn acquire(path: &Path, wait: bool) -> Result<Self> {
+        let file = Self::open(path)?;
         if wait {
             fs2::FileExt::lock_exclusive(&file)
         } else {
@@ -100,6 +113,7 @@ mod tests {
         assert_eq!(read::<Vec<u8>>(&path)?, Some(vec![4]));
         let lock = FileLock::acquire(&dir.path().join("state.lock"), false)?;
         assert!(FileLock::acquire(&dir.path().join("state.lock"), false).is_err());
+        assert!(FileLock::try_acquire(&dir.path().join("state.lock"))?.is_none());
         drop(lock);
         assert!(FileLock::acquire(&dir.path().join("state.lock"), false).is_ok());
         Ok(())

@@ -1,9 +1,9 @@
 //! Client orchestration; protocol code only sees an already-connected stream.
 use crate::{
-    endpoint::{Contact, Endpoint},
+    endpoint::{Address, Contact, Endpoint},
     model::Peer,
     platform, protocol,
-    storage::{Alias, AliasStore, Device, Hints, TrustStore},
+    storage::{Alias, AliasStore, Device, Hints, TrustStore, Turn},
 };
 use anyhow::{Context, Result};
 use std::{future::Future, time::Duration};
@@ -31,12 +31,32 @@ pub async fn connect(name: &Alias) -> Result<crate::ssh::Session> {
     let device = Device::open(Device::default_root()?, None)?;
     connect_named(&device, name).await
 }
+/// Wait for other local operations with this host to finish.
+async fn take_turn(device: &Device, host: Address) -> Result<Turn> {
+    Turn::wait(device.root(), host, || {
+        eprintln!("blugit: waiting for another blugit operation with this host to finish...")
+    })
+    .await
+}
 pub async fn connect_named(device: &Device, name: &Alias) -> Result<crate::ssh::Session> {
     let aliases = AliasStore::new(device.root().into());
-    let endpoint = aliases.resolve(name)?.with_context(|| {
-        format!("name {name} is not registered on this device; run blugit join CODE {name}")
-    })?;
-    let (session, resolved) = connect_resolved(device, &endpoint).await?;
+    let registered = || {
+        aliases.resolve(name)?.with_context(|| {
+            format!("name {name} is not registered on this device; run blugit join CODE {name}")
+        })
+    };
+    let mut endpoint = registered()?;
+    let turn = loop {
+        let turn = take_turn(device, endpoint.address).await?;
+        // The operation that went first may have found a new channel, or even
+        // registered the name on another host.
+        let waited_for = endpoint.address;
+        endpoint = registered()?;
+        if endpoint.address == waited_for {
+            break turn;
+        }
+    };
+    let (mut session, resolved) = connect_resolved(device, &endpoint).await?;
     // The channel is only a hint for next time. Failing to save it must not
     // discard a connection that has already authenticated the right repository.
     if resolved.channel != endpoint.channel
@@ -44,10 +64,14 @@ pub async fn connect_named(device: &Device, name: &Alias) -> Result<crate::ssh::
     {
         eprintln!("blugit: connected, but could not save the host's new channel: {error:#}");
     }
+    session.hold(turn);
     Ok(session)
 }
 pub async fn connect_as(device: &Device, endpoint: &Endpoint) -> Result<crate::ssh::Session> {
-    Ok(connect_resolved(device, endpoint).await?.0)
+    let turn = take_turn(device, endpoint.address).await?;
+    let (mut session, _) = connect_resolved(device, endpoint).await?;
+    session.hold(turn);
+    Ok(session)
 }
 async fn connect_resolved(
     device: &Device,
@@ -95,6 +119,7 @@ pub async fn enroll(
             "name {name} is already bound to another host; choose a different name, or run blugit forget {name} to reuse it"
         );
     }
+    let _turn = take_turn(device, contact.address).await?;
     let stream = crate::resolver::narrated(dial_with_retry(|| platform::connect(&contact)), || {
         eprintln!("Still connecting to the host...")
     })

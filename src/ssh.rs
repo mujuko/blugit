@@ -5,7 +5,7 @@ use crate::{
     model::Peer,
     platform::Connection,
     server::Shutdown,
-    storage::{Device, ShareStore, TrustStore},
+    storage::{Device, ShareStore, TrustStore, Turn},
 };
 use anyhow::{Context, Result, bail, ensure};
 use russh::{
@@ -208,11 +208,16 @@ pub struct Session {
     share: crate::model::ShareId,
     advertises: Arc<OnceLock<bool>>,
     _cancel: DropGuard,
+    _turn: Option<Turn>,
 }
 pub(crate) fn username(share: crate::model::ShareId, peer: &Peer) -> String {
     format!("{share}.{}", peer.id())
 }
 impl Session {
+    /// Keep other local operations away from this host until the session ends.
+    pub(crate) fn hold(&mut self, turn: Turn) {
+        self._turn = Some(turn);
+    }
     /// Whether the host publishes its channel over SDP; unknown for older hosts.
     pub fn host_advertises(&self) -> Option<bool> {
         self.advertises.get().copied()
@@ -325,6 +330,7 @@ pub async fn connect(stream: Connection, device: &Device, endpoint: &Endpoint) -
             share: endpoint.share,
             advertises,
             _cancel: cancel,
+            _turn: None,
         })
     })
     .await

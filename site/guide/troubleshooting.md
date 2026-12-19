@@ -79,6 +79,7 @@ blugit のメッセージは英語で表示されます。表示されたメッ�
 | `Bluetooth is switched off` | Bluetooth がオフになっています（Linux）。オンにしてください |
 | `connect to BlueZ; is bluetoothd running?` | Bluetooth のサービスが動いていません（Linux）。BlueZ が入っていて、起動しているか確かめてください |
 | `Bluetooth connection failed; check the host address and channel` | ホストにつながりませんでした。ホストが共有中か、Bluetooth がオンか、距離が離れすぎていないか確かめてください |
+| `waiting for another blugit operation with this host to finish` | 同じホストとの別の操作が終わるのを待っています。終わると自動で続きます。10分待っても終わらなければエラーになるので、先の操作が終わってからやり直してください |
 | `still connecting to the host`<br>`still looking for the registered repository` | 接続に時間がかかっているだけで、エラーではありません。そのままお待ちください |
 | `the host did not answer` | ホストの PC が応答しません。電源と Bluetooth が入っていて、近くにあるか確かめてください |
 | `the host refused this channel` | ホストの PC には届きましたが、その接続口では共有していません。ホストが `blugit host` を実行しているか、接続コードが新しいものか確かめてください |
