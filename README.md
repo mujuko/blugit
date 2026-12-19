@@ -166,6 +166,7 @@ blugit revoke ./demo.git <DEVICE-ID>
 
 各コマンドの詳しい使い方は、`blugit <コマンド> --help` で確認できます。
 鍵と登録情報の保存先は、環境変数 `BLUGIT_HOME` で変更できます。
+`blugit --state-dir` でも指定できますが、Gitから呼ばれる `git-remote-blugit` には伝わりません。ゲストでは `BLUGIT_HOME` にも同じ保存先を指定してください。
 
 ## 困ったとき
 

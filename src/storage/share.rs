@@ -113,10 +113,15 @@ impl ShareStore {
         let metadata = atomic::read::<Metadata>(&store.directory().join("share.json"))?
             .context("share is not registered for this device")?;
         ensure!(
-            metadata.schema == 1
-                && metadata.id == store.id
-                && metadata.repository == store.repository,
+            metadata.schema == 1 && metadata.id == store.id,
             "share metadata does not match repository"
+        );
+        // Same rule as register(): a move keeps its devices, so access can be
+        // revoked before the repository is shared again. A copy has none.
+        ensure!(
+            metadata.repository == store.repository || !metadata.repository.exists(),
+            "this is a copy of {}; manage the registered devices there, or run blugit host here to share the copy separately",
+            metadata.repository.display()
         );
         Ok(store)
     }
@@ -270,8 +275,24 @@ mod tests {
         fs::copy(a.repository().join(MARKER), copy.join(MARKER))?;
         let b = ShareStore::register(d.path().join("state"), &copy)?;
         assert_ne!(a.id(), b.id());
+        let guest = Peer {
+            name: "Guest".into(),
+            key: [1; 32],
+            ssh_key: [3; 32],
+        };
+        a.grant(&guest)?;
+        let unshared_copy = d.path().join("unshared copy.git");
+        fs::create_dir(&unshared_copy)?;
+        fs::copy(a.repository().join(MARKER), unshared_copy.join(MARKER))?;
+        let error = ShareStore::load(d.path().join("state"), &unshared_copy)
+            .err()
+            .context("copy managed the original's devices")?;
+        assert!(error.to_string().contains("this is a copy of"), "{error:#}");
+        fs::remove_dir_all(&unshared_copy)?;
         let moved = d.path().join("moved.git");
         fs::rename(a.repository(), &moved)?;
+        let managed = ShareStore::load(d.path().join("state"), &moved)?;
+        assert_eq!(managed.members()?.peers, [guest]);
         let moved = ShareStore::register(d.path().join("state"), &moved)?;
         assert_eq!(a.id(), moved.id());
         Ok(())
@@ -313,7 +334,7 @@ mod tests {
         )?;
         fs::write(a.devices().join("02020202-copy.json"), b"{}")?;
         let members = a.members()?;
-        assert_eq!(members.peers, [healthy.clone()]);
+        assert_eq!(members.peers, std::slice::from_ref(&healthy));
         assert_eq!(members.damaged.len(), 2);
         assert!(
             a.member(&damaged_key).is_err(),

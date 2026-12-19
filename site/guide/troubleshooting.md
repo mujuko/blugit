@@ -34,7 +34,9 @@
 
 ### 登録名が見つからない
 
-`git clone blugit://demo` で `repository not registered; run blugit join first` と表示されたときは、登録名の打ち間違いか、このPCでまだ `blugit join` していないかのどちらかです。
+`git clone blugit://demo` で `name demo is not registered on this device` と表示されたときは、登録名の打ち間違いか、このPCでまだ `blugit join` していないかのどちらかです。
+
+`blugit --state-dir` で保存先を変えて `join` した場合は、Git を使うターミナルでも環境変数 `BLUGIT_HOME` に同じ保存先を指定してください。登録が終わったときに、そのままコピーして使えるコマンドが表示されます。
 
 ## エラーメッセージから探す
 
@@ -65,7 +67,10 @@ blugit のメッセージは英語で表示されます。表示されたメッ�
 | メッセージ | 意味と対処 |
 |---|---|
 | `Cannot read the record of device …` | その端末の登録記録が壊れています。その端末だけ接続できません。`blugit revoke` に表示されたIDを指定して記録を消し、ゲストで `blugit join` し直してください |
-| `host requires a bare repository: git init --bare <path>` | 共有できるのは bare リポジトリだけです。[講座：ホスト①](/guide/#host)の手順で作ってください |
+| `host requires a bare repository` | 普段の作業フォルダは、そのままでは共有できません。メッセージに表示された `git clone --bare` のコマンドで共有用のコピーを作り、そちらを `blugit host` に指定してください |
+| `cannot open repository …` | 指定した場所が見つかりません。場所を確かめるか、[講座：ホスト①](/guide/#host)の手順で新しく作ってください |
+| `Git cannot use … as a repository` | Git がその場所をリポジトリとして読めません。続けて表示される Git のメッセージを確かめてください |
+| `this is a copy of …` | 共有中のリポジトリのコピーです。登録した端末は、表示された元のリポジトリで管理してください |
 | `another blugit process holds …` | このPCで、すでに別の `blugit host` が動いています。先にそちらを止めてください |
 | `bind RFCOMM channel; omit --channel for automatic allocation` | `--channel` で指定した番号が使用中です。別の番号にするか、`--channel` を外してください |
 | `Bluetooth is not available on this device` | このPCの Bluetooth が使えません。Bluetooth をオンにし、OS の利用許可も確かめてください |

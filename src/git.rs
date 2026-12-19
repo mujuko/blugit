@@ -21,16 +21,29 @@ fn git_command() -> Command {
 }
 
 pub async fn validate_repository(path: &Path) -> Result<PathBuf> {
-    let path = dunce::canonicalize(path).context("resolve repository path")?;
+    let path = dunce::canonicalize(path).with_context(|| {
+        format!(
+            "cannot open repository {}; create a new one with: git init --bare --initial-branch=main <path>",
+            path.display()
+        )
+    })?;
     let output = git_command()
         .current_dir(&path)
         .args(["rev-parse", "--is-bare-repository"])
         .output()
         .await
         .context("run Git (is Git installed?)")?;
+    // Git explains a missing, damaged or untrusted repository better than we can.
     ensure!(
-        output.status.success() && output.stdout == b"true\n",
-        "host requires a bare repository: git init --bare <path>"
+        output.status.success(),
+        "Git cannot use {} as a repository: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    ensure!(
+        output.stdout == b"true\n",
+        "host requires a bare repository; make a copy to share with: git clone --bare \"{path}\" \"{path}.git\"",
+        path = path.display()
     );
     Ok(path)
 }
@@ -144,6 +157,42 @@ pub(crate) async fn serve(channel: Channel<russh::server::Msg>, mut child: Child
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn unusable_repositories_are_explained_by_their_actual_problem() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let init = |args: &[&str], path: &Path| -> Result<()> {
+            let output = std::process::Command::new("git")
+                .arg("init")
+                .args(args)
+                .arg(path)
+                .output()?;
+            ensure!(output.status.success(), "git init failed");
+            Ok(())
+        };
+        let bare = dir.path().join("shared.git");
+        init(&["--bare"], &bare)?;
+        assert_eq!(
+            validate_repository(&bare).await?,
+            dunce::canonicalize(&bare)?
+        );
+        let project = dir.path().join("project");
+        init(&[], &project)?;
+        std::fs::write(bare.join("config"), "[core\n")?;
+        for (path, expected, unrelated) in [
+            (&project, "git clone --bare", "git init"),
+            (
+                &dir.path().join("missing.git"),
+                "git init --bare",
+                "git clone",
+            ),
+            (&bare, "config", "git init"),
+        ] {
+            let error = format!("{:#}", validate_repository(path).await.unwrap_err());
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains(unrelated), "{error}");
+        }
+        Ok(())
+    }
     #[test]
     fn exec_accepts_only_git_services_for_the_hosted_share() {
         let share = ShareId::generate();

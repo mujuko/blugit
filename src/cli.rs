@@ -181,6 +181,25 @@ fn print_host(repository: &Path, peer: &Peer, code: ConnectionCode, automatic: b
     );
 }
 
+/// Git starts the remote helper itself, so --state-dir cannot reach it. Show how
+/// to select the same directory when it is not the one the helper would use.
+fn helper_environment(root: &Path, default: Option<&Path>) -> Option<String> {
+    let root = std::path::absolute(root).unwrap_or_else(|_| root.into());
+    if default
+        .and_then(|path| std::path::absolute(path).ok())
+        .as_ref()
+        == Some(&root)
+    {
+        return None;
+    }
+    let root = root.to_string_lossy();
+    Some(if cfg!(windows) {
+        format!("$env:BLUGIT_HOME = '{}'", root.replace('\'', "''"))
+    } else {
+        format!("export BLUGIT_HOME='{}'", root.replace('\'', "'\\''"))
+    })
+}
+
 fn root(path: Option<PathBuf>) -> Result<PathBuf> {
     match path {
         Some(p) => Ok(p),
@@ -298,12 +317,16 @@ async fn execute(command: Command, root: PathBuf) -> Result<()> {
             .await?;
             anstream::println!(
                 "\n{SUCCESS}✓{SUCCESS:#} Registered with {} [{}] as {BOLD}{name}{BOLD:#}.\
-                 \n\nTo clone the repository:\
-                 \n  {BOLD}git clone {}{BOLD:#}",
+                 \n\nTo clone the repository:",
                 host.name,
                 host.short_id(),
-                name.url()
             );
+            if let Some(command) =
+                helper_environment(device.root(), Device::default_root().ok().as_deref())
+            {
+                anstream::println!("  {BOLD}{command}{BOLD:#}");
+            }
+            anstream::println!("  {BOLD}git clone {}{BOLD:#}", name.url());
         }
         Command::Peers { repository } => {
             let share = ShareStore::load(root, &repository)?;
@@ -373,6 +396,22 @@ mod tests {
         );
         input.answer("\n", repo);
         assert!(!answer.try_recv().unwrap());
+    }
+
+    #[test]
+    fn clone_instructions_select_a_custom_state_directory_for_the_git_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom = dir.path().join("it's here");
+        assert_eq!(helper_environment(&custom, Some(&custom)), None);
+        let command = helper_environment(&custom, Some(dir.path())).unwrap();
+        assert!(command.contains("BLUGIT_HOME"), "{command}");
+        let quoted = if cfg!(windows) {
+            "it''s here'"
+        } else {
+            "it'\\''s here'"
+        };
+        assert!(command.ends_with(quoted), "{command}");
+        assert!(helper_environment(&custom, None).is_some());
     }
 
     #[test]

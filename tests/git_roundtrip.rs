@@ -148,7 +148,10 @@ impl Harness {
             "join: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("git clone blugit://demo"));
+        let instructions = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(instructions.contains("git clone blugit://demo"));
+        // This guest uses --state-dir, which the helper started by Git cannot see.
+        assert!(instructions.contains("BLUGIT_HOME"), "{instructions}");
     }
     fn enroll(&self, name: &str, answer: &str) -> Output {
         self.enroll_at(&self.host, name, answer)
