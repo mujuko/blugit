@@ -327,9 +327,14 @@ impl Listener {
     }
 }
 
+/// How `native/macos.m` reports that it cannot open the link to the device. The
+/// helper sends no separate code, because any change to its binary can make macOS
+/// ask for the Bluetooth permission again.
+const LINK_FAILURE: &str = "Baseband connection failed";
+
 /// The helper opens the link to the device before any RFCOMM channel on it.
 fn connect_error(error: anyhow::Error) -> anyhow::Error {
-    if error.to_string().contains("Baseband connection failed") {
+    if error.to_string().contains(LINK_FAILURE) {
         return error.context(HostUnreachable);
     }
     error
@@ -407,6 +412,21 @@ mod tests {
             actual: i32,
             incoming: i32,
         ) -> i32;
+    }
+
+    #[test]
+    fn only_a_failed_link_to_the_device_means_that_the_host_is_unreachable() {
+        use super::{HostUnreachable, LINK_FAILURE, connect_error};
+        let helper = include_str!("../../native/macos.m");
+        let report = format!("Fail([NSString stringWithFormat:@\"{LINK_FAILURE}: ");
+        assert_eq!(helper.matches(&report).count(), 1);
+        let unreachable = |report| {
+            connect_error(anyhow::anyhow!("Bluetooth helper: {report}")).is::<HostUnreachable>()
+        };
+        assert!(unreachable(format!("{LINK_FAILURE}: 0xe00002bc")));
+        assert!(!unreachable(
+            "RFCOMM connection failed: 0xe00002bc (channel 7)".into()
+        ));
     }
 
     #[test]

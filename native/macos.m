@@ -1195,6 +1195,7 @@ int blugit_macos_main(int argc, const char **argv) {
             IOBluetoothDevice *device = [IOBluetoothDevice deviceWithAddressString:@(argv[1])];
             if (!device) Fail(@"Invalid remote Bluetooth address");
             IOReturn status = [device openConnection];
+            // src/platform/macos.rs recognizes this text as LINK_FAILURE.
             if (status != kIOReturnSuccess) Fail([NSString stringWithFormat:@"Baseband connection failed: 0x%x", status]);
             Bridge *bridge = [Bridge new];
             IOBluetoothRFCOMMChannel *channel = nil;

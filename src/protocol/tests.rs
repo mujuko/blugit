@@ -193,6 +193,42 @@ async fn wrong_repository_or_changed_host_keys_never_prompt_or_overwrite() -> Re
     Ok(())
 }
 
+/// The JSON is written out because released versions send and expect exactly this.
+#[tokio::test]
+async fn refusals_are_exchanged_as_in_released_versions() -> Result<()> {
+    let wrong_share =
+        br#"{"status":"Rejected","reason":"share ID does not match the hosted repository"}"#;
+    let busy = br#"{"status":"Rejected","reason":"another registration is pending"}"#;
+
+    let f = Fixture::new()?;
+    let (server, _notices) = f.server();
+    let refusal = async |share: ShareId| {
+        let (a, b) = tokio::io::duplex(4096);
+        let mut guest: Connection = Box::new(b);
+        let asked = Request {
+            operation: Operation::Enroll,
+            share: Some(share),
+            peer: f.guest.peer().clone(),
+        };
+        request(&mut guest, &asked).await?;
+        assert!(server.accept(Box::new(a)).await.is_err());
+        framing::receive(&mut guest).await
+    };
+    assert_eq!(refusal(ShareId::generate()).await?, wrong_share);
+    let pending = server.slot.try_acquire()?;
+    assert_eq!(refusal(f.share.id()).await?, busy);
+    drop(pending);
+
+    for (response, is_wrong_share) in [(&wrong_share[..], true), (&busy[..], false)] {
+        let (a, b) = tokio::io::duplex(4096);
+        let (mut host, mut guest): (Connection, Connection) = (Box::new(a), Box::new(b));
+        framing::send(&mut host, response).await?;
+        let error = reply(&mut guest, None).await.err().context("accepted")?;
+        assert_eq!(error.is::<WrongShare>(), is_wrong_share, "{error:#}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn same_device_cannot_replace_its_registered_ssh_key() -> Result<()> {
     let f = Fixture::new()?;
