@@ -84,14 +84,15 @@ impl FileLock {
             Err(e) => Err(e).with_context(|| format!("lock {}", path.display())),
         }
     }
-    pub fn acquire(path: &Path, wait: bool) -> Result<Self> {
+    /// Fail while another process holds the lock.
+    pub fn acquire_now(path: &Path) -> Result<Self> {
+        Self::try_acquire(path)?
+            .with_context(|| format!("another blugit process holds {}", path.display()))
+    }
+    /// Wait until no other process holds the lock.
+    pub fn acquire(path: &Path) -> Result<Self> {
         let file = Self::open(path)?;
-        if wait {
-            fs2::FileExt::lock_exclusive(&file)
-        } else {
-            fs2::FileExt::try_lock_exclusive(&file)
-        }
-        .with_context(|| format!("another blugit process holds {}", path.display()))?;
+        fs2::FileExt::lock_exclusive(&file).with_context(|| format!("lock {}", path.display()))?;
         Ok(Self(file))
     }
 }
@@ -111,11 +112,11 @@ mod tests {
         write(&path, &vec![1, 2, 3])?;
         write(&path, &vec![4])?;
         assert_eq!(read::<Vec<u8>>(&path)?, Some(vec![4]));
-        let lock = FileLock::acquire(&dir.path().join("state.lock"), false)?;
-        assert!(FileLock::acquire(&dir.path().join("state.lock"), false).is_err());
+        let lock = FileLock::acquire_now(&dir.path().join("state.lock"))?;
+        assert!(FileLock::acquire_now(&dir.path().join("state.lock")).is_err());
         assert!(FileLock::try_acquire(&dir.path().join("state.lock"))?.is_none());
         drop(lock);
-        assert!(FileLock::acquire(&dir.path().join("state.lock"), false).is_ok());
+        assert!(FileLock::acquire_now(&dir.path().join("state.lock")).is_ok());
         Ok(())
     }
     #[cfg(unix)]

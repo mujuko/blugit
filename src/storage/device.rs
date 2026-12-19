@@ -37,7 +37,7 @@ impl Device {
     }
     pub fn open(root: PathBuf, name: Option<String>) -> Result<Self> {
         atomic::private_dir(&root)?;
-        let _lock = atomic::FileLock::acquire(&root.join("identity.lock"), true)?;
+        let _lock = atomic::FileLock::acquire(&root.join("identity.lock"))?;
         let path = root.join("identity.json");
         let stored = atomic::read::<Record>(&path)?;
         let is_new = stored.is_none();

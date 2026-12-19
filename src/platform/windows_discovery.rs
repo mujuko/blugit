@@ -3,7 +3,7 @@
 use crate::endpoint::{Address, Channel};
 use anyhow::{Context, Result, ensure};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::{mem::size_of, process::Stdio, ptr, time::Duration};
+use std::{mem::size_of, process::Stdio, ptr};
 use windows_sys::{
     Win32::{
         Devices::Bluetooth::{AF_BTH, BTHPROTO_RFCOMM, NS_BTH, SOCKADDR_BTH},
@@ -49,43 +49,27 @@ pub fn internal_helper() -> Option<u8> {
     })
 }
 
-pub(super) async fn candidates(address: Address) -> Vec<Channel> {
-    let result = async {
-        let mut command = tokio::process::Command::new(std::env::current_exe()?);
-        command
-            .arg(MODE)
-            .arg(address.to_string())
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(8), command.output())
-            .await
-            .context("SDP discovery timed out")??;
-        ensure!(
-            output.status.success(),
-            "SDP provider failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        ensure!(output.stdout.len() <= 512, "oversized SDP helper response");
-        let channels: Vec<u8> = serde_json::from_slice(&output.stdout)?;
-        ensure!(channels.len() <= 30, "too many SDP candidate channels");
-        channels
-            .into_iter()
-            .map(Channel::try_from)
-            .collect::<Result<Vec<_>>>()
-    }
-    .await;
-    match result {
-        Ok(channels) => channels,
-        Err(error) => {
-            if std::env::var_os("BLUGIT_BLUETOOTH_DIAGNOSTICS").is_some() {
-                eprintln!("blugit: {error:#}");
-            }
-            Vec::new()
-        }
-    }
+/// Dropping the returned future also ends the child.
+pub async fn discovery_channels(address: Address) -> Result<Vec<Channel>> {
+    let output = tokio::process::Command::new(std::env::current_exe()?)
+        .arg(MODE)
+        .arg(address.to_string())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    ensure!(
+        output.status.success(),
+        "SDP provider failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    ensure!(output.stdout.len() <= 512, "oversized SDP helper response");
+    let channels: Vec<u8> = serde_json::from_slice(&output.stdout)?;
+    ensure!(channels.len() <= 30, "too many SDP candidate channels");
+    channels.into_iter().map(Channel::try_from).collect()
 }
 
 struct Lookup(HANDLE);

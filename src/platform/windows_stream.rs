@@ -36,7 +36,7 @@ impl BluetoothStream {
         socket.set_nonblocking(false)?;
         let mut reader = socket.try_clone()?;
         let mut writer = socket.try_clone()?;
-        let diagnostics = std::env::var_os("BLUGIT_BLUETOOTH_DIAGNOSTICS").is_some();
+        let diagnostics = super::diagnostics();
         let socket_id = socket.as_raw_socket();
         if diagnostics {
             eprintln!(
@@ -196,7 +196,7 @@ impl Drop for BluetoothStream {
         // This wakes both blocking socket workers, including on Ctrl+C and a
         // cancelled connection. Dropping input also wakes a full blocking_send.
         let result = self.socket.shutdown(Shutdown::Both);
-        if std::env::var_os("BLUGIT_BLUETOOTH_DIAGNOSTICS").is_some() {
+        if super::diagnostics() {
             eprintln!(
                 "blugit Bluetooth: Winsock stream dropped socket={} shutdown={result:?}",
                 self.socket.as_raw_socket()

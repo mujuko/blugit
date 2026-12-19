@@ -287,7 +287,7 @@ pub async fn run() -> Result<u8> {
         } => {
             let repository = git::validate_repository(&repository).await?;
             let device = Device::open(root, None)?;
-            let _lock = FileLock::acquire(&device.root().join("hosting.lock"), false)?;
+            let _lock = FileLock::acquire_now(&device.root().join("hosting.lock"))?;
             let share = ShareStore::register(device.root().into(), &repository)?;
             let (mut rx, signals) = signals();
             let hints = Hints::new(device.root().into());
@@ -333,7 +333,7 @@ pub async fn run() -> Result<u8> {
             }
             let repository = git::validate_repository(&repository).await?;
             let device = Device::open(root, None)?;
-            let _lock = FileLock::acquire(&device.root().join("hosting.lock"), false)?;
+            let _lock = FileLock::acquire_now(&device.root().join("hosting.lock"))?;
             let share = ShareStore::register(device.root().into(), &repository)?;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let code = ConnectionCode(Contact {

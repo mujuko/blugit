@@ -1,4 +1,5 @@
 //! Winsock RFCOMM with automatic or explicit channel allocation.
+pub use super::windows_discovery::discovery_channels;
 use super::{Connection, HostUnreachable, RadioUnavailable};
 use crate::endpoint::{Address, Channel, Contact};
 use anyhow::{Context, Result, ensure};

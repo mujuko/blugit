@@ -62,7 +62,7 @@ impl TrustStore {
     }
     pub(crate) fn remove(&self, e: &Endpoint) -> Result<()> {
         let path = self.path(e);
-        let _lock = FileLock::acquire(&path.with_extension("lock"), true)?;
+        let _lock = FileLock::acquire(&path.with_extension("lock"))?;
         match fs::remove_file(&path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 Err(error).with_context(|| format!("remove {}", path.display()))
@@ -73,7 +73,7 @@ impl TrustStore {
     pub(crate) fn pin(&self, e: &Endpoint, host: &Peer) -> Result<()> {
         host.validate()?;
         // Different aliases may concurrently enroll the same host and share.
-        let _lock = FileLock::acquire(&self.path(e).with_extension("lock"), true)?;
+        let _lock = FileLock::acquire(&self.path(e).with_extension("lock"))?;
         self.check_keys(e, host)?;
         atomic::write(
             &self.path(e),

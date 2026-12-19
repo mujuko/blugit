@@ -195,29 +195,11 @@ async fn read_discovery_channels(output: &mut (impl AsyncRead + Unpin)) -> Resul
     parse_discovery_channels(&bytes)
 }
 
-pub(crate) async fn discovery_channels(address: Address) -> Vec<Channel> {
-    let result = tokio::time::timeout(Duration::from_secs(8), async {
-        // The process guard also owns cancellation while Bluetooth/TCC or the
-        // OS SDP query is pending. No blocking query survives in this process.
-        let (_process, mut output) = start(&["discover".into(), address.to_string()]).await?;
-        read_discovery_channels(&mut output).await
-    })
-    .await;
-    match result {
-        Ok(Ok(channels)) => channels,
-        Ok(Err(error)) => {
-            if std::env::var_os("BLUGIT_BLUETOOTH_DIAGNOSTICS").is_some() {
-                eprintln!("blugit Bluetooth: SDP discovery failed: {error:#}");
-            }
-            Vec::new()
-        }
-        Err(_) => {
-            if std::env::var_os("BLUGIT_BLUETOOTH_DIAGNOSTICS").is_some() {
-                eprintln!("blugit Bluetooth: SDP discovery timed out after 8 seconds");
-            }
-            Vec::new()
-        }
-    }
+pub async fn discovery_channels(address: Address) -> Result<Vec<Channel>> {
+    // The process guard also owns cancellation while Bluetooth/TCC or the OS SDP
+    // query is pending. No blocking query survives in this process.
+    let (_process, mut output) = start(&["discover".into(), address.to_string()]).await?;
+    read_discovery_channels(&mut output).await
 }
 
 struct Bridge {

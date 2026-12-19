@@ -13,7 +13,6 @@ use std::{
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 const CACHED_TIMEOUT: Duration = Duration::from_secs(45);
-const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(15);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(120);
 const UNREACHABLE_RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -60,7 +59,7 @@ fn is_final(error: &anyhow::Error) -> bool {
 }
 
 /// Refresh advertised contacts before dialing a potentially stale channel.
-/// `dial` must authenticate both the pinned host key and the requested share ID.
+/// `discovery` must limit its own time, and `dial` must authenticate both the pinned host key and the requested share ID.
 pub(crate) async fn resolve<T, F, Fut, D>(
     endpoint: &Endpoint,
     discovery: D,
@@ -106,9 +105,7 @@ where
     Fut: Future<Output = Result<T>>,
     D: Future<Output = Vec<Channel>>,
 {
-    let hints = timeout(DISCOVERY_TIMEOUT, discovery)
-        .await
-        .unwrap_or_default();
+    let hints = discovery.await;
     let advertised = !hints.is_empty();
     let channels = if advertised {
         hints
@@ -146,7 +143,7 @@ where
     };
     progress.failed.store(1, Relaxed);
     progress.total.store(channels.len(), Relaxed);
-    let diagnostics = std::env::var_os("BLUGIT_BLUETOOTH_DIAGNOSTICS").is_some();
+    let diagnostics = crate::platform::diagnostics();
     if diagnostics {
         eprintln!(
             "blugit: initial RFCOMM channel {}: {initial_error:#}",

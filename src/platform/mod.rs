@@ -2,11 +2,16 @@
 use crate::endpoint::{Address, Channel, Contact};
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use tokio::io::{AsyncRead, AsyncWrite};
+use std::time::Duration;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    time::timeout,
+};
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 pub type Connection = Box<dyn Stream>;
 pub const CHUNK: usize = 32768;
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -48,6 +53,11 @@ impl std::fmt::Display for HostUnreachable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("the host did not answer; check that it is nearby with Bluetooth turned on")
     }
+}
+/// Whether to trace connections on standard error. The macOS helper inherits and
+/// reads the same variable.
+pub(crate) fn diagnostics() -> bool {
+    std::env::var_os("BLUGIT_BLUETOOTH_DIAGNOSTICS").is_some()
 }
 #[async_trait]
 pub trait Acceptor: Send {
@@ -99,6 +109,8 @@ fn allocated_channel(requested: Option<Channel>, selected: u32) -> Result<Channe
     );
     Ok(selected)
 }
+/// The channels that a host advertises over SDP. They are only a hint, so a query
+/// that fails or takes too long is the same as a host that advertises nothing.
 pub(crate) async fn discovery_channels(address: Address) -> Vec<Channel> {
     #[cfg(feature = "test-transport")]
     if std::env::var_os("BLUGIT_TEST_ADDR").is_some()
@@ -111,19 +123,16 @@ pub(crate) async fn discovery_channels(address: Address) -> Vec<Channel> {
             .map(|channel| channel.try_into().expect("test channel"))
             .collect();
     }
-    #[cfg(windows)]
-    {
-        windows_discovery::candidates(address).await
-    }
-    #[cfg(target_os = "macos")]
-    {
-        native::discovery_channels(address).await
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = address;
+    let found = match timeout(DISCOVERY_TIMEOUT, native::discovery_channels(address)).await {
+        Ok(found) => found,
+        Err(_) => Err(anyhow::anyhow!("no answer in time")),
+    };
+    found.unwrap_or_else(|error| {
+        if diagnostics() {
+            eprintln!("blugit Bluetooth: SDP discovery failed: {error:#}");
+        }
         Vec::new()
-    }
+    })
 }
 pub async fn connect(endpoint: &Contact) -> Result<Connection> {
     #[cfg(feature = "test-transport")]

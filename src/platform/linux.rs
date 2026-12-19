@@ -30,6 +30,11 @@ pub async fn connect(e: &Contact) -> Result<Connection> {
         .map_err(connect_error)?;
     Ok(Box::new(stream))
 }
+/// Reading SDP records of another device is not supported here. The channel is
+/// then found by trying the candidates.
+pub async fn discovery_channels(_: Address) -> Result<Vec<Channel>> {
+    Ok(Vec::new())
+}
 pub struct Listener {
     pub address: Address,
     pub channel: u8,

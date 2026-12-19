@@ -61,7 +61,7 @@ pub struct ShareStore {
 impl ShareStore {
     pub fn register(root: PathBuf, repository: &Path) -> Result<Self> {
         let repository = dunce::canonicalize(repository)?;
-        let _catalog = FileLock::acquire(&root.join("catalog.lock"), true)?;
+        let _catalog = FileLock::acquire(&root.join("catalog.lock"))?;
         let marker = atomic::read::<Marker>(&repository.join(MARKER))?;
         let mut id = if let Some(marker) = marker {
             ensure!(marker.schema == 1, "unsupported share marker schema");
@@ -154,7 +154,7 @@ impl ShareStore {
     }
     pub(crate) fn grant(&self, peer: &Peer) -> Result<()> {
         peer.validate()?;
-        let _lock = FileLock::acquire(&self.directory().join("members.lock"), true)?;
+        let _lock = FileLock::acquire(&self.directory().join("members.lock"))?;
         atomic::write(
             &self.device_file(peer.id),
             &Member {
@@ -201,7 +201,7 @@ impl ShareStore {
             "device ID must be 8..64 hex digits"
         );
         let prefix = prefix.to_ascii_lowercase();
-        let _lock = FileLock::acquire(&self.directory().join("members.lock"), true)?;
+        let _lock = FileLock::acquire(&self.directory().join("members.lock"))?;
         let members = self.members()?;
         let readable = members.peers.into_iter().map(|peer| Revoked {
             id: peer.id,

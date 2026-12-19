@@ -154,10 +154,7 @@ impl AliasStore {
     }
     // The lock file stays behind: removing it could split the lock in two.
     fn lock(&self, name: &Alias) -> Result<FileLock> {
-        FileLock::acquire(
-            &self.root.join("aliases").join(format!("alias-{name}.lock")),
-            false,
-        )
+        FileLock::acquire_now(&self.root.join("aliases").join(format!("alias-{name}.lock")))
     }
     pub(crate) fn refresh_contact(
         &self,
