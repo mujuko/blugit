@@ -90,7 +90,7 @@ async fn ssh_carries_git_output_stderr_and_nonzero_exit_without_wire_frames() ->
     let f = Fixture::new()?;
     let (stream, _stop, task) = f.start();
     let session = connect(stream, &f.guest, &f.endpoint).await?;
-    let channel = session.exec("git-upload-pack", false).await?;
+    let channel = session.exec(GitService::UploadPack, false).await?;
     // EOF without a Git request makes upload-pack report a real protocol error.
     let (status, stdout, stderr) = complete(channel, session).await?;
     ensure!(
@@ -107,7 +107,7 @@ async fn host_git_speaks_protocol_v2_only_when_the_guest_asks_for_it() -> Result
         let f = Fixture::new()?;
         let (stream, _stop, task) = f.start();
         let session = connect(stream, &f.guest, &f.endpoint).await?;
-        let channel = session.exec("git-upload-pack", requested).await?;
+        let channel = session.exec(GitService::UploadPack, requested).await?;
         let (_, stdout, _) = complete(channel, session).await?;
         let greeting = String::from_utf8_lossy(&stdout).contains("version 2");
         assert_eq!(greeting, requested);
@@ -184,7 +184,7 @@ async fn revoked_devices_cannot_authenticate_or_start_a_new_exec() -> Result<()>
     let (stream, _stop, task) = f.start();
     let session = connect(stream, &f.guest, &f.endpoint).await?;
     f.share.revoke(&f.guest.peer().id())?;
-    assert!(session.exec("git-receive-pack", false).await.is_err());
+    assert!(session.exec(GitService::ReceivePack, false).await.is_err());
     drop(session);
     let _ = timeout(Duration::from_secs(2), task).await?;
     let (stream, _stop, task) = f.start();
@@ -289,7 +289,7 @@ async fn revocation_after_exec_allows_the_authorized_transfer_to_finish() -> Res
     let f = Fixture::new()?;
     let (stream, _stop, task) = f.start();
     let session = connect(stream, &f.guest, &f.endpoint).await?;
-    let channel = session.exec("git-upload-pack", false).await?;
+    let channel = session.exec(GitService::UploadPack, false).await?;
     f.share.revoke(&f.guest.peer().id())?;
     complete(channel, session).await?;
     timeout(Duration::from_secs(2), task).await???;
@@ -306,7 +306,7 @@ async fn stop_cancels_authenticated_connections_waiting_for_exec() -> Result<()>
     assert!(
         timeout(
             Duration::from_secs(2),
-            session.exec("git-upload-pack", false)
+            session.exec(GitService::UploadPack, false)
         )
         .await?
         .is_err()
@@ -336,7 +336,7 @@ async fn buffered_radio_bridge_delivers_final_ssh_close_before_it_is_dropped() -
         &f.endpoint,
     )
     .await?;
-    let channel = session.exec("git-upload-pack", false).await?;
+    let channel = session.exec(GitService::UploadPack, false).await?;
     complete(channel, session).await?;
     timeout(Duration::from_secs(2), task).await???;
     Ok(())
@@ -347,7 +347,7 @@ async fn abort_stops_an_active_git_session_and_its_ssh_transport() -> Result<()>
     let f = Fixture::new()?;
     let (stream, stop, task) = f.start();
     let session = connect(stream, &f.guest, &f.endpoint).await?;
-    let mut channel = session.exec("git-upload-pack", false).await?;
+    let mut channel = session.exec(GitService::UploadPack, false).await?;
     stop.send(Shutdown::Abort)?;
     timeout(Duration::from_secs(2), task).await???;
     timeout(Duration::from_secs(2), async {
@@ -424,7 +424,7 @@ async fn idle_git_session(
     let (host, share) = (f.host.clone(), f.share.clone());
     let task = tokio::spawn(async move { serve(a, &host, share, shutdown).await });
     let session = connect(b, &f.guest, &f.endpoint).await?;
-    let mut channel = session.exec("git-upload-pack", false).await?;
+    let mut channel = session.exec(GitService::UploadPack, false).await?;
     // The advertisement has arrived; Git now waits for the guest's request.
     ensure!(
         matches!(channel.wait().await, Some(ChannelMsg::Data { .. })),
@@ -530,7 +530,7 @@ async fn premature_channel_close_cancels_git_without_waiting_for_more_input() ->
     let f = Fixture::new()?;
     let (stream, _stop, task) = f.start();
     let session = connect(stream, &f.guest, &f.endpoint).await?;
-    let channel = session.exec("git-upload-pack", false).await?;
+    let channel = session.exec(GitService::UploadPack, false).await?;
     channel.close().await?;
     assert!(timeout(Duration::from_secs(2), task).await??.is_err());
     assert!(session.finish().await.is_err());

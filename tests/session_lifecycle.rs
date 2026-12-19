@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use blugit::{
     endpoint::{Channel, Endpoint},
+    git::GitService,
     platform::{Acceptor, Connection},
     protocol,
     server::{self, Host, Shutdown},
@@ -107,7 +108,7 @@ async fn graceful_stop_allows_git_to_reach_ssh_close_and_completion() -> Result<
         .await
         .map_err(|_| anyhow::anyhow!("acceptor stopped"))?;
     let client = ssh::connect(Box::new(b), &guest, &endpoint).await?;
-    let mut channel = client.exec("git-upload-pack", false).await?;
+    let mut channel = client.exec(GitService::UploadPack, false).await?;
     stop_tx.send(Shutdown::Drain)?;
     tokio::task::yield_now().await;
     assert!(!running.is_finished(), "stop aborted a running Git session");

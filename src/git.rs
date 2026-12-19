@@ -68,20 +68,57 @@ pub async fn validate_repository(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Parse a restricted SSH exec without invoking a shell or accepting a path.
-pub(crate) fn parse_exec(command: &[u8], share: ShareId) -> Option<&'static str> {
-    for (service, subcommand) in [
-        ("git-upload-pack", "upload-pack"),
-        ("git-receive-pack", "receive-pack"),
-    ] {
-        if command == format!("{service} '{share}'").as_bytes() {
-            return Some(subcommand);
+/// The only Git services that a guest can use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GitService {
+    /// Serves clone, fetch and pull.
+    UploadPack,
+    /// Serves push.
+    ReceivePack,
+}
+impl GitService {
+    const ALL: [Self; 2] = [Self::UploadPack, Self::ReceivePack];
+
+    /// The name that Git gives to remote helpers and SSH servers.
+    fn name(self) -> &'static str {
+        match self {
+            Self::UploadPack => "git-upload-pack",
+            Self::ReceivePack => "git-receive-pack",
         }
     }
-    None
+    /// The same service as a subcommand of `git`.
+    fn subcommand(self) -> &'static str {
+        match self {
+            Self::UploadPack => "upload-pack",
+            Self::ReceivePack => "receive-pack",
+        }
+    }
+    /// What the guest is doing, in the words of its user.
+    pub(crate) fn operation(self) -> &'static str {
+        match self {
+            Self::UploadPack => "fetch",
+            Self::ReceivePack => "push",
+        }
+    }
+    pub(crate) fn from_name(name: &[u8]) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|service| service.name().as_bytes() == name)
+    }
+    /// The SSH exec request for this service on a shared repository.
+    pub(crate) fn exec_command(self, share: ShareId) -> String {
+        format!("{} '{share}'", self.name())
+    }
+    /// Parse a restricted SSH exec without invoking a shell or accepting a path.
+    pub(crate) fn from_exec_command(command: &[u8], share: ShareId) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|service| service.exec_command(share).as_bytes() == command)
+    }
 }
 
-pub(crate) fn spawn(service: &str, repository: &Path, protocol_v2: bool) -> Result<Child> {
+pub(crate) fn spawn(service: GitService, repository: &Path, protocol_v2: bool) -> Result<Child> {
+    let subcommand = service.subcommand();
     let mut command = git_command();
     if protocol_v2 {
         command.env(PROTOCOL_V2.0, PROTOCOL_V2.1);
@@ -93,14 +130,14 @@ pub(crate) fn spawn(service: &str, repository: &Path, protocol_v2: bool) -> Resu
     #[cfg(unix)]
     command.process_group(0);
     command
-        .arg(service)
+        .arg(subcommand)
         .arg(repository)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("start git {service}"))
+        .with_context(|| format!("start git {subcommand}"))
 }
 
 /// Relay one Git service and return whether Git itself exited successfully.
@@ -219,21 +256,29 @@ mod tests {
     #[test]
     fn exec_accepts_only_git_services_for_the_hosted_share() {
         let share = ShareId::generate();
-        assert_eq!(
-            parse_exec(format!("git-upload-pack '{share}'").as_bytes(), share),
-            Some("upload-pack")
-        );
-        assert_eq!(
-            parse_exec(format!("git-receive-pack '{share}'").as_bytes(), share),
-            Some("receive-pack")
-        );
+        for (command, service) in [
+            (format!("git-upload-pack '{share}'"), GitService::UploadPack),
+            (
+                format!("git-receive-pack '{share}'"),
+                GitService::ReceivePack,
+            ),
+        ] {
+            assert_eq!(service.exec_command(share), command);
+            assert_eq!(
+                GitService::from_exec_command(command.as_bytes(), share),
+                Some(service)
+            );
+        }
         for command in [
             format!("git-upload-pack '{}'", ShareId::generate()),
             "git-upload-pack '../other.git'".into(),
             format!("git-upload-pack '{share}'; echo injected"),
             "sh".into(),
         ] {
-            assert_eq!(parse_exec(command.as_bytes(), share), None);
+            assert_eq!(
+                GitService::from_exec_command(command.as_bytes(), share),
+                None
+            );
         }
     }
 }

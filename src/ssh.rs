@@ -1,7 +1,7 @@
 //! SSH directly over the RFCOMM byte stream. Only a single Git exec is allowed.
 use crate::{
     endpoint::Endpoint,
-    git,
+    git::{self, GitService},
     model::Peer,
     platform::Connection,
     server::Shutdown,
@@ -225,13 +225,9 @@ impl Session {
     /// The virtual path is the registered share ID, never a filesystem path.
     pub async fn exec(
         &self,
-        service: &str,
+        service: GitService,
         protocol_v2: bool,
     ) -> Result<Channel<russh::client::Msg>> {
-        ensure!(
-            matches!(service, "git-upload-pack" | "git-receive-pack"),
-            "unsupported Git service"
-        );
         tokio::time::timeout(SETUP_TIMEOUT, async {
             let mut channel = self.handle.channel_open_session().await?;
             if protocol_v2 {
@@ -240,9 +236,7 @@ impl Session {
                 let (name, value) = git::PROTOCOL_V2;
                 channel.set_env(false, name, value).await?;
             }
-            channel
-                .exec(true, format!("{service} '{}'", self.share))
-                .await?;
+            channel.exec(true, service.exec_command(self.share)).await?;
             let mut reason = Vec::new();
             loop {
                 match channel.wait().await {
@@ -486,7 +480,7 @@ impl russh::server::Handler for Server {
         command: &[u8],
         session: &mut russh::server::Session,
     ) -> Result<()> {
-        let service = git::parse_exec(command, self.share.id());
+        let service = GitService::from_exec_command(command, self.share.id());
         let authorized = match &self.peer {
             Some(peer) => self
                 .share
@@ -528,12 +522,12 @@ impl russh::server::Handler for Server {
         let channel = self.channel.take().context("missing Git channel")?;
         let done = self.done.take().context("duplicate Git exec")?;
         let peer = self.peer.as_ref().unwrap();
-        let operation = if service == "receive-pack" {
-            "push"
-        } else {
-            "fetch"
-        };
-        let label = format!("{:?} [{}]: {operation}", peer.name, peer.short_id());
+        let label = format!(
+            "{:?} [{}]: {}",
+            peer.name,
+            peer.short_id(),
+            service.operation()
+        );
         eprintln!("{label} started.");
         self.job = Some(tokio::spawn(async move {
             let result = git::serve(channel, child).await;

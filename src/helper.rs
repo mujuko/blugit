@@ -1,5 +1,9 @@
-use crate::{platform::CHUNK, storage::Alias};
-use anyhow::{Result, bail, ensure};
+use crate::{
+    git::{self, GitService},
+    platform::CHUNK,
+    storage::Alias,
+};
+use anyhow::{Context, Result, bail, ensure};
 use std::io::{Read, Write};
 
 pub async fn run() -> Result<u8> {
@@ -38,21 +42,27 @@ pub async fn run() -> Result<u8> {
                 output.write_all(b"connect\n\n")?;
                 output.flush()?;
             }
-            b"connect git-upload-pack" => return transfer(&name, "git-upload-pack").await,
-            b"connect git-receive-pack" => return transfer(&name, "git-receive-pack").await,
             b"" => return Ok(0),
-            _ => bail!(
-                "unsupported helper command: {}",
-                String::from_utf8_lossy(&command)
-            ),
+            command => {
+                let service = command
+                    .strip_prefix(b"connect ")
+                    .and_then(GitService::from_name)
+                    .with_context(|| {
+                        format!(
+                            "unsupported helper command: {}",
+                            String::from_utf8_lossy(command)
+                        )
+                    })?;
+                return transfer(&name, service).await;
+            }
         }
     }
 }
 
-async fn transfer(name: &Alias, service: &str) -> Result<u8> {
+async fn transfer(name: &Alias, service: GitService) -> Result<u8> {
     let protocol_v2 = async {
         // Git has no version 2 for push and does not request it there either.
-        service == "git-upload-pack" && crate::git::wants_protocol_v2().await
+        service == GitService::UploadPack && git::wants_protocol_v2().await
     };
     let (session, protocol_v2) = tokio::join!(crate::client::connect(name), protocol_v2);
     let session = session?;
