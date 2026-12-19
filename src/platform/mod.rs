@@ -7,7 +7,6 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 pub type Connection = Box<dyn Stream>;
 pub const CHUNK: usize = 32768;
-pub const SERVICE: uuid::Uuid = uuid::Uuid::from_u128(0x86b63824106648f5a694fd5ba0f90ed5);
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -99,9 +98,6 @@ fn allocated_channel(requested: Option<Channel>, selected: u32) -> Result<Channe
         "requested RFCOMM channel is unavailable; omit --channel to allocate a free channel"
     );
     Ok(selected)
-}
-pub async fn local_address() -> Result<Address> {
-    native::local_address().await
 }
 pub(crate) async fn discovery_channels(address: Address) -> Vec<Channel> {
     #[cfg(feature = "test-transport")]

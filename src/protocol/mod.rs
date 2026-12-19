@@ -27,7 +27,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub struct EnrollmentNotice {
-    pub share: ShareId,
     pub peer: Peer,
     /// Only this connection may consume the answer. Dropping it means no.
     pub decision: oneshot::Sender<bool>,
@@ -125,7 +124,6 @@ impl Server {
         send_status(secure, messages::PENDING).await?;
         let (decision, answer) = oneshot::channel();
         (self.notify)(EnrollmentNotice {
-            share: self.share.id(),
             peer: peer.clone(),
             decision,
         });
@@ -175,20 +173,8 @@ async fn reject(stream: &mut Connection, code: Refusal) -> Result<()> {
     timeout(HANDSHAKE_TIMEOUT, framing::send_json(stream, &response)).await?
 }
 
-pub async fn enroll(stream: Connection, device: &Device, endpoint: &Endpoint) -> Result<Peer> {
-    Ok(enroll_at(
-        stream,
-        device,
-        endpoint.contact(),
-        Some(endpoint.share),
-        |_| {},
-    )
-    .await?
-    .1)
-}
-
 /// Discover the share and pin its host only after the host accepts this device.
-pub async fn enroll_at(
+pub async fn enroll(
     mut stream: Connection,
     device: &Device,
     contact: Contact,

@@ -19,6 +19,8 @@ use windows_sys::{
 };
 
 const MODE: &str = "__discover-bluetooth";
+/// The service that hosts advertise; the same as `ServiceUUID` in `native/macos.m`.
+const SERVICE: u128 = 0x86b63824_1066_48f5_a694_fd5ba0f90ed5;
 const MAX_RESPONSE: usize = 65536;
 
 pub fn internal_helper() -> Option<u8> {
@@ -129,7 +131,7 @@ fn query(address: Address) -> Result<Vec<u8>> {
     {
         return Err(last_error().into());
     }
-    let mut service = GUID::from_u128(super::SERVICE.as_u128());
+    let mut service = GUID::from_u128(SERVICE);
     let request = WSAQUERYSETW {
         dwSize: size_of::<WSAQUERYSETW>() as u32,
         lpServiceClassId: &mut service,

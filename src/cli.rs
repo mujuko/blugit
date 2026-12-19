@@ -481,7 +481,6 @@ mod tests {
         let make_request = || {
             let (decision, answer) = tokio::sync::oneshot::channel();
             let notice = EnrollmentNotice {
-                share: crate::model::ShareId::generate(),
                 peer: Peer {
                     name: "Guest".into(),
                     key: [1; 32],

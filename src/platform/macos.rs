@@ -3,7 +3,7 @@
 //! Unix sockets to RFCOMM without opening any IP listener.
 use super::{Connection, HostUnreachable, RadioUnavailable};
 use crate::endpoint::{Address, Channel, Contact};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     ffi::CString,
     hash::{Hash, Hasher},
@@ -158,11 +158,6 @@ fn helper_error(line: &str) -> Option<anyhow::Error> {
     })
 }
 
-pub async fn local_address() -> Result<Address> {
-    let (_process, mut output) = start(&["address".into()]).await?;
-    line(&mut output).await?.parse()
-}
-
 const DISCOVERY_OUTPUT_LIMIT: usize = 128;
 
 fn parse_discovery_channels(bytes: &[u8]) -> Result<Vec<Channel>> {
@@ -265,19 +260,7 @@ pub struct Listener {
     output: BufReader<tokio::net::UnixStream>,
 }
 
-fn notification_mode(value: Option<&std::ffi::OsStr>) -> Result<&'static str> {
-    match value.map(OsStrExt::as_bytes) {
-        None | Some(b"channel") => Ok("channel"),
-        Some(b"all") => Ok("all"),
-        _ => bail!("BLUGIT_MACOS_NOTIFICATION_MODE must be channel or all"),
-    }
-}
-
 pub async fn listen(channel: Option<Channel>) -> Result<Listener> {
-    // Internal comparison of two public SDK registration paths. Both modes
-    // live in the same permission-owning binary; the default stays filtered.
-    let mode = std::env::var_os("BLUGIT_MACOS_NOTIFICATION_MODE");
-    let mode = notification_mode(mode.as_deref())?;
     let directory = std::sync::Arc::new(tempfile::tempdir()?);
     let path = directory.path().join("stream");
     let socket = tokio::net::UnixListener::bind(&path)?;
@@ -285,7 +268,6 @@ pub async fn listen(channel: Option<Channel>) -> Result<Listener> {
         "host".into(),
         path.to_str().context("socket path is not UTF-8")?.into(),
         channel.map_or(0, Channel::get).to_string(),
-        mode.into(),
     ])
     .await?;
     let value = line(&mut output).await?;
@@ -463,22 +445,6 @@ mod tests {
     }
 
     #[test]
-    fn notification_mode_defaults_to_channel_and_only_accepts_explicit_modes() {
-        use std::ffi::OsStr;
-        assert_eq!(super::notification_mode(None).unwrap(), "channel");
-        for mode in ["channel", "all"] {
-            assert_eq!(
-                super::notification_mode(Some(OsStr::new(mode))).unwrap(),
-                mode
-            );
-        }
-        for invalid in ["", "ALL", "0", "channel all"] {
-            assert!(super::notification_mode(Some(OsStr::new(invalid))).is_err());
-        }
-        assert!(super::notification_mode(Some(OsStr::from_bytes(b"\xff"))).is_err());
-    }
-
-    #[test]
     fn sdp_channel_reader_checks_structure_types_and_range_without_the_sdk_getter() {
         for fixture in 0..=25 {
             let expected = match fixture {
@@ -509,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn both_notification_modes_reject_unowned_existing_outgoing_and_wrong_channels() {
+    fn notifications_for_unowned_existing_outgoing_and_wrong_channels_are_rejected() {
         for complete in 0..=1 {
             for own in 0..=1 {
                 for existing in 0..=1 {

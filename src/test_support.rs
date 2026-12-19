@@ -81,7 +81,7 @@ pub(crate) async fn join(
     guest: &Device,
     endpoint: &Endpoint,
 ) -> Result<(Endpoint, Peer)> {
-    protocol::enroll_at(
+    protocol::enroll(
         stream,
         guest,
         endpoint.contact(),

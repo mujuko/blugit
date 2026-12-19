@@ -87,7 +87,7 @@ pub async fn connect_with_timeout(endpoint: &Contact, budget: Duration) -> Resul
         Err(error) => Err(error),
     }
 }
-pub async fn local_address() -> Result<Address> {
+async fn local_address() -> Result<Address> {
     tokio::task::spawn_blocking(|| -> Result<Address> {
         // SAFETY: initialize every Win32 size field and close find/radio handles.
         unsafe {

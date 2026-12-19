@@ -24,13 +24,12 @@ async fn approval_pins_keys_only_after_confirmation_and_repeat_join_skips_prompt
     let (a, b) = tokio::io::duplex(67);
     let (host, guest) = tokio::join!(
         server.accept(Box::new(a)),
-        enroll_at(Box::new(b), &f.guest, f.endpoint.contact(), None, |host| {
+        enroll(Box::new(b), &f.guest, f.endpoint.contact(), None, |host| {
             assert_eq!(host, f.host.peer());
             assert!(trust.host(&f.endpoint).unwrap().is_none());
             assert!(f.share.members().unwrap().is_empty());
             let notice = notices.try_recv().unwrap();
             assert_eq!(notice.peer, *f.guest.peer());
-            assert_eq!(notice.share, f.share.id());
             notice.decision.send(true).unwrap();
         })
     );
@@ -90,7 +89,7 @@ async fn modified_share_or_ssh_keys_fail_authentication_and_are_not_saved() -> R
         let (host, guest, relay) = timeout(Duration::from_secs(5), async {
             tokio::join!(
                 server.accept(Box::new(a)),
-                enroll_at(
+                enroll(
                     Box::new(b),
                     &f.guest,
                     f.endpoint.contact(),
@@ -240,7 +239,7 @@ async fn expiry_disconnect_and_denial_never_grant_and_release_the_slot() -> Resu
             };
             timeout(
                 limit,
-                enroll_at(Box::new(b), &f.guest, f.endpoint.contact(), None, |_| {
+                enroll(Box::new(b), &f.guest, f.endpoint.contact(), None, |_| {
                     if scenario == "deny" {
                         notices.try_recv().unwrap().decision.send(false).unwrap();
                     }
@@ -283,7 +282,7 @@ async fn registration_flushes_the_buffered_bridge_before_returning() -> Result<(
     let (host, guest) = timeout(Duration::from_secs(5), async {
         tokio::join!(
             server.accept(Box::new(a)),
-            enroll_at(
+            enroll(
                 BufferedBridge::wrap(b),
                 &f.guest,
                 f.endpoint.contact(),

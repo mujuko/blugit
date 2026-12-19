@@ -67,12 +67,6 @@ pub async fn connect_named(device: &Device, name: &Alias) -> Result<crate::ssh::
     session.hold(turn);
     Ok(session)
 }
-pub async fn connect_as(device: &Device, endpoint: &Endpoint) -> Result<crate::ssh::Session> {
-    let turn = take_turn(device, endpoint.address).await?;
-    let (mut session, _) = connect_resolved(device, endpoint).await?;
-    session.hold(turn);
-    Ok(session)
-}
 async fn connect_resolved(
     device: &Device,
     endpoint: &Endpoint,
@@ -125,7 +119,7 @@ pub async fn enroll(
     })
     .await
     .context("connect Bluetooth transport")?;
-    let (endpoint, host) = protocol::enroll_at(
+    let (endpoint, host) = protocol::enroll(
         stream,
         device,
         contact,
@@ -160,11 +154,15 @@ mod tests {
             share: ShareId::generate(),
             channel: Channel::try_from(7)?,
         };
-        let error = connect_as(&device, &endpoint)
+        let name = "unregistered".parse()?;
+        AliasStore::new(device.root().into())
+            .reserve(&name)?
+            .save(&endpoint)?;
+        let error = connect_named(&device, &name)
             .await
             .err()
             .context("unregistered share was accepted")?;
-        assert!(error.to_string().contains("not registered"));
+        assert!(error.to_string().contains("repository not registered"));
         let error = connect_named(&device, &"missing".parse()?)
             .await
             .err()

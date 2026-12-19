@@ -10,10 +10,6 @@ async fn adapter() -> Result<(bluer::Session, bluer::Adapter)> {
     ensure!(adapter.is_powered().await?, "Bluetooth is switched off");
     Ok((session, adapter))
 }
-pub async fn local_address() -> Result<Address> {
-    let (_session, adapter) = adapter().await?;
-    adapter.address().await?.to_string().parse()
-}
 /// The kernel reports a page timeout as EHOSTDOWN, and a missing or switched-off
 /// local adapter as EHOSTUNREACH or ENETDOWN.
 fn connect_error(error: std::io::Error) -> anyhow::Error {

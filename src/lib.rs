@@ -1,17 +1,17 @@
 //! Single-repository sharing with host approval and pinned SSH keys.
 mod cli;
-pub mod client;
-pub mod connection_code;
-pub mod endpoint;
-pub mod git;
+mod client;
+mod connection_code;
+mod endpoint;
+mod git;
 mod helper;
-pub mod model;
-pub mod platform;
-pub mod protocol;
+mod model;
+mod platform;
+mod protocol;
 mod resolver;
-pub mod server;
-pub mod ssh;
-pub mod storage;
+mod server;
+mod ssh;
+mod storage;
 #[cfg(test)]
 mod test_support;
 

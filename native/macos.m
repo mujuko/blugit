@@ -64,10 +64,6 @@ static int ReserveChannel(const char *directory, int requested, uint32_t used, i
 }
 
 #ifdef BLUGIT_TEST_TRANSPORT
-int blugit_test_reserve_channel(const char *directory, int requested, int *selected) {
-    return ReserveChannel(directory, requested, 0, selected);
-}
-
 int blugit_test_reserve_unused_channel(const char *directory, int requested, uint32_t used, int *selected) {
     return ReserveChannel(directory, requested, used, selected);
 }
@@ -1118,13 +1114,10 @@ int blugit_macos_main(int argc, const char **argv) {
         NSString *mode = @(argv[0]);
         NSString *address = IOBluetoothHostController.defaultController.addressAsString;
         if (!address) Fail(@"No local Bluetooth address");
-        if ([mode isEqualToString:@"address"]) { puts(address.UTF8String); return 0; }
         if ([mode isEqualToString:@"discover"] && argc == 2) { DiscoverChannels(@(argv[1])); return 0; }
-        if ([mode isEqualToString:@"host"] && argc == 4) {
+        if ([mode isEqualToString:@"host"] && argc == 3) {
             int requested = atoi(argv[2]);
             if (requested < 0 || requested > 30) Fail(@"Invalid RFCOMM channel");
-            NSString *notificationMode = @(argv[3]);
-            if (![notificationMode isEqualToString:@"channel"] && ![notificationMode isEqualToString:@"all"]) Fail(@"Invalid RFCOMM notification mode");
             __attribute__((objc_precise_lifetime)) Listener *listener = [Listener new];
             listener.path = @(argv[1]);
             listener.existingChannels = [NSMutableSet new];
@@ -1179,13 +1172,9 @@ int blugit_macos_main(int argc, const char **argv) {
                 BluetoothSDPServiceRecordHandle handle = 0;
                 IOReturn status = [PublishedRecord getServiceRecordHandle:&handle];
                 uint64_t generation = ReadPublicationGeneration([PublishedRecord getAttributeDataElement:0x0200]);
-                fprintf(stderr, "blugit Bluetooth: published channel=%u record=0x%x generation=%llu status=0x%x notifications=%s token=%s\n", reserved, handle, (unsigned long long)generation, status, notificationMode.UTF8String, PublishedToken.description.UTF8String);
+                fprintf(stderr, "blugit Bluetooth: published channel=%u record=0x%x generation=%llu status=0x%x token=%s\n", reserved, handle, (unsigned long long)generation, status, PublishedToken.description.UTF8String);
             }
-            if ([notificationMode isEqualToString:@"all"]) {
-                PublishedNotification = [IOBluetoothRFCOMMChannel registerForChannelOpenNotifications:listener selector:@selector(opened:channel:)];
-            } else {
-                PublishedNotification = [IOBluetoothRFCOMMChannel registerForChannelOpenNotifications:listener selector:@selector(opened:channel:) withChannelID:reserved direction:kIOBluetoothUserNotificationChannelDirectionIncoming];
-            }
+            PublishedNotification = [IOBluetoothRFCOMMChannel registerForChannelOpenNotifications:listener selector:@selector(opened:channel:) withChannelID:reserved direction:kIOBluetoothUserNotificationChannelDirectionIncoming];
             if (!PublishedNotification) { ReleaseService(); Fail(@"Cannot listen on allocated RFCOMM channel"); }
             listener.registrationComplete = YES;
             printf("READY\t%s\t%d\n", address.UTF8String, reserved);
