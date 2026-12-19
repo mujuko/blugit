@@ -16,6 +16,7 @@ struct RunningHost {
     address: String,
     code: String,
     prompts: mpsc::Receiver<()>,
+    log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     input: std::sync::Mutex<Option<std::process::ChildStdin>>,
 }
 impl RunningHost {
@@ -39,8 +40,11 @@ impl RunningHost {
         let stderr = child.stderr.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (prompt_tx, prompts) = mpsc::channel();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let lines = log.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                lines.lock().unwrap().push(line.clone());
                 if line.trim().starts_with("Allow read/write access to ") && line.contains("[y/N]")
                 {
                     let _ = prompt_tx.send(());
@@ -64,6 +68,7 @@ impl RunningHost {
             address: String::new(),
             code: String::new(),
             prompts,
+            log,
         };
         let lines = rx
             .recv_timeout(Duration::from_secs(10))
@@ -81,6 +86,24 @@ impl RunningHost {
             .recv_timeout(Duration::from_secs(10))
             .expect("host did not ask for approval");
         writeln!(self.input.lock().unwrap().as_mut().unwrap(), "{answer}").unwrap();
+    }
+    /// The host reports the end of a transfer just after the guest has exited.
+    fn wait_for_log(&self, expected: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !self
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains(expected))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "host never logged {expected:?}: {:?}",
+                self.log.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     fn stop(&mut self) {
         let _ = self.child.kill();
@@ -445,6 +468,37 @@ fn damaged_device_record_does_not_block_managing_the_others() {
         );
     }
     assert_eq!(fs::read_dir(devices).unwrap().count(), 0);
+}
+
+#[test]
+fn host_log_tells_fetches_from_pushes_and_reports_their_end() {
+    let h = Harness::new();
+    h.join();
+    h.ok(&h.root, &["clone", "blugit://demo", "work"]);
+    h.host.wait_for_log("]: fetch started.");
+    h.host.wait_for_log("]: fetch ended.");
+    assert!(
+        !h.host
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("push"))
+    );
+    let work = h.root.join("work");
+    h.ok(&work, &["commit", "--allow-empty", "-m", "change"]);
+    h.ok(&work, &["push", "origin", "HEAD:main"]);
+    h.host.wait_for_log("]: push started.");
+    h.host.wait_for_log("]: push ended.");
+    assert!(
+        !h.host
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains('\x07')),
+        "redirected output must not contain the approval bell"
+    );
 }
 
 #[test]

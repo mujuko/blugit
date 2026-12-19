@@ -13,7 +13,7 @@ use anstyle::{AnsiColor, Effects, Style};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{
-    io,
+    io::{self, IsTerminal},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -79,6 +79,12 @@ enum ApprovalInput {
     Closed,
 }
 
+/// Approval expires, so call back a host operator who is using another window.
+/// Windows Terminal and most others turn this into a sound or a taskbar flash.
+fn bell(terminal: bool) -> &'static str {
+    if terminal { "\x07" } else { "" }
+}
+
 impl ApprovalInput {
     fn request(&mut self, notice: EnrollmentNotice, repository: &Path) {
         match self {
@@ -137,6 +143,7 @@ fn approvals(repository: &Path) -> Result<Notify> {
         .context("start approval input reader")?;
     let path = repository.to_owned();
     Ok(Arc::new(move |notice| {
+        eprint!("{}", bell(io::stderr().is_terminal()));
         input.lock().unwrap().request(notice, &path)
     }))
 }
@@ -412,6 +419,12 @@ mod tests {
         };
         assert!(command.ends_with(quoted), "{command}");
         assert!(helper_environment(&custom, None).is_some());
+    }
+
+    #[test]
+    fn approval_bell_never_reaches_redirected_output() {
+        assert_eq!(bell(true), "\x07");
+        assert_eq!(bell(false), "");
     }
 
     #[test]

@@ -330,6 +330,22 @@ Git講座の地図のリモートが、**Bluetooth の先にあるホストのPC
 
 <Slide>
 
+## ホストの画面で転送を見守る
+
+<TerminalScreen
+  who="host"
+  :lines="[
+    ['&quot;GUEST-PC&quot; [a7b83c10de42]: push started.', 'ゲストが push を始めました'],
+    ['&quot;GUEST-PC&quot; [a7b83c10de42]: push ended.', '転送が終わりました'],
+  ]"
+/>
+
+clone と pull は `fetch` と表示されます。push が受け入れられたかどうかは、ゲストのGitの表示で確かめてください。
+
+</Slide>
+
+<Slide>
+
 ## ホスト自身も作業する
 
 <AnnotatedCommand

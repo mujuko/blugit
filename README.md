@@ -105,6 +105,7 @@ blugit join 00MX-8433-A77D demo
   Allow read/write access to "demo.git"? [y/N] (180s)
 ```
 
+申請が届くと、対応するターミナルでは通知音や点滅でも知らせます。
 ホストは申請した相手を確認して、許可するなら `y` を入力して Enter を押します。拒否するなら `n` または Enter だけを押します。
 ゲストに `Registered with ...` と表示されたら完了です。OSがBluetoothのペアリングを求めた場合は、画面の案内に従ってください。
 
@@ -123,6 +124,8 @@ cd work
 git push -u origin main   # commitした変更を送る
 git pull --ff-only        # 他の人の変更を取り込む
 ```
+
+ホストの画面には、ゲストごとに `fetch`（clone／pullを含む）と `push` の開始・終了が表示されます。
 
 ホスト自身も編集するなら、`git clone ./demo.git host-work` で作業コピーを作ってください。
 同じ接続先へのGit操作は、同時に実行せず1つずつ行ってください。

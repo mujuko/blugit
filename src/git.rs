@@ -80,7 +80,8 @@ pub(crate) fn spawn(service: &str, repository: &Path) -> Result<Child> {
         .with_context(|| format!("start git {service}"))
 }
 
-pub(crate) async fn serve(channel: Channel<russh::server::Msg>, mut child: Child) -> Result<()> {
+/// Relay one Git service and return whether Git itself exited successfully.
+pub(crate) async fn serve(channel: Channel<russh::server::Msg>, mut child: Child) -> Result<bool> {
     let (mut input, output) = channel.split();
     let mut stdin = Some(child.stdin.take().context("Git stdin")?);
     let stdout = child.stdout.take().context("Git stdout")?;
@@ -144,14 +145,13 @@ pub(crate) async fn serve(channel: Channel<russh::server::Msg>, mut child: Child
             .await?;
         output.eof().await?;
         output.close().await?;
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(status.success())
     };
     tokio::pin!(incoming, outgoing);
     tokio::select! {
-        result = &mut incoming => result?,
-        result = &mut outgoing => result?,
+        result = &mut incoming => result,
+        result = &mut outgoing => result,
     }
-    Ok(())
 }
 
 #[cfg(test)]

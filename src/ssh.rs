@@ -357,7 +357,8 @@ impl russh::server::Handler for Server {
             session.channel_failure(id)?;
             return Ok(());
         }
-        let child = match git::spawn(service.unwrap(), self.share.repository()) {
+        let service = service.unwrap();
+        let child = match git::spawn(service, self.share.repository()) {
             Ok(child) => child,
             Err(error) => {
                 eprintln!("Cannot start Git: {error:#}");
@@ -371,13 +372,26 @@ impl russh::server::Handler for Server {
         let channel = self.channel.take().context("missing Git channel")?;
         let done = self.done.take().context("duplicate Git exec")?;
         let peer = self.peer.as_ref().unwrap();
-        eprintln!(
-            "Authenticated SSH device={:?} id={}",
-            peer.name,
-            peer.short_id()
-        );
+        let operation = if service == "receive-pack" {
+            "push"
+        } else {
+            "fetch"
+        };
+        let label = format!("{:?} [{}]: {operation}", peer.name, peer.short_id());
+        eprintln!("{label} started.");
         self.job = Some(tokio::spawn(async move {
-            let _ = done.send(git::serve(channel, child).await);
+            let result = git::serve(channel, child).await;
+            match &result {
+                Ok(true) => eprintln!("{label} ended."),
+                Ok(false) => eprintln!("{label} ended with a Git error."),
+                // The server reports the interruption together with its reason.
+                Err(_) => {}
+            }
+            let _ = done.send(
+                result
+                    .map(|_| ())
+                    .with_context(|| format!("{label} interrupted")),
+            );
         }));
         Ok(())
     }
