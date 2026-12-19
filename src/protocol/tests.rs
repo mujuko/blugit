@@ -1,13 +1,5 @@
 use super::*;
-use crate::{endpoint::Channel, test_support::BufferedBridge};
-
-struct Fixture {
-    _dir: tempfile::TempDir,
-    host: Device,
-    guest: Device,
-    share: ShareStore,
-    endpoint: Endpoint,
-}
+use crate::test_support::{BufferedBridge, Fixture, join};
 
 #[tokio::test]
 async fn invalid_registration_header_closes_connection_without_prompting() -> Result<()> {
@@ -55,7 +47,7 @@ async fn approval_pins_keys_only_after_confirmation_and_repeat_join_skips_prompt
     let (a, b) = tokio::io::duplex(67);
     let (host, guest) = tokio::join!(
         server.accept(Box::new(a)),
-        enroll(Box::new(b), &f.guest, &f.endpoint)
+        join(Box::new(b), &f.guest, &f.endpoint)
     );
     host?;
     guest?;
@@ -123,26 +115,6 @@ async fn modified_share_or_ssh_keys_fail_authentication_and_are_not_saved() -> R
 }
 
 impl Fixture {
-    fn new() -> Result<Self> {
-        let dir = tempfile::tempdir()?;
-        let repo = dir.path().join("repo.git");
-        std::fs::create_dir(&repo)?;
-        let host = Device::open(dir.path().join("host"), Some("Host".into()))?;
-        let guest = Device::open(dir.path().join("guest"), Some("Guest".into()))?;
-        let share = ShareStore::register(host.root().into(), &repo)?;
-        let endpoint = Endpoint {
-            address: "AA:BB:CC:DD:EE:FF".parse()?,
-            share: share.id(),
-            channel: Channel::try_from(7)?,
-        };
-        Ok(Self {
-            _dir: dir,
-            host,
-            guest,
-            share,
-            endpoint,
-        })
-    }
     fn server(
         &self,
     ) -> (
@@ -180,7 +152,7 @@ async fn wrong_repository_or_changed_host_keys_never_prompt_or_overwrite() -> Re
         let (a, b) = tokio::io::duplex(4096);
         let (host, guest) = tokio::join!(
             server.accept(Box::new(a)),
-            enroll(Box::new(b), &f.guest, &endpoint)
+            join(Box::new(b), &f.guest, &endpoint)
         );
         assert!(host.is_err() && guest.is_err());
         assert!(notices.try_recv().is_err());
@@ -246,7 +218,7 @@ async fn same_device_cannot_replace_its_registered_ssh_key() -> Result<()> {
     let (a, b) = tokio::io::duplex(4096);
     let (host, guest) = tokio::join!(
         server.accept(Box::new(a)),
-        enroll(Box::new(b), &f.guest, &f.endpoint)
+        join(Box::new(b), &f.guest, &f.endpoint)
     );
     assert!(host.is_err() && guest.is_err());
     assert!(notices.try_recv().is_err());

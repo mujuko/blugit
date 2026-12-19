@@ -1,44 +1,15 @@
 use super::*;
-use crate::{endpoint::Channel as RfcommChannel, model::ShareId};
+use crate::{
+    model::ShareId,
+    test_support::{Fixture, complete},
+};
 use tokio::time::timeout;
 
-struct Fixture {
-    _dir: tempfile::TempDir,
-    host: Device,
-    guest: Device,
-    share: ShareStore,
-    endpoint: Endpoint,
-}
 impl Fixture {
-    fn new() -> Result<Self> {
-        let dir = tempfile::tempdir()?;
-        let repo = dir.path().join("host repo.git");
-        ensure!(
-            std::process::Command::new("git")
-                .args(["init", "--bare", "--initial-branch=main"])
-                .arg(&repo)
-                .output()?
-                .status
-                .success(),
-            "git init failed"
-        );
-        let host = Device::open(dir.path().join("host"), Some("Host".into()))?;
-        let guest = Device::open(dir.path().join("guest"), Some("Guest".into()))?;
-        let share = ShareStore::register(host.root().into(), &repo)?;
-        share.grant(guest.peer())?;
-        let endpoint = Endpoint {
-            address: "AA:BB:CC:DD:EE:FF".parse()?,
-            channel: RfcommChannel::try_from(7)?,
-            share: share.id(),
-        };
-        TrustStore::new(guest.root().into()).pin(&endpoint, host.peer())?;
-        Ok(Self {
-            _dir: dir,
-            host,
-            guest,
-            share,
-            endpoint,
-        })
+    fn registered() -> Result<Self> {
+        let fixture = Self::with_git_repository()?;
+        fixture.register_guest()?;
+        Ok(fixture)
     }
     fn start(
         &self,
@@ -56,38 +27,9 @@ impl Fixture {
     }
 }
 
-async fn complete(
-    mut channel: Channel<russh::client::Msg>,
-    session: Session,
-) -> Result<(u32, Vec<u8>, Vec<u8>)> {
-    channel.eof().await?;
-    timeout(Duration::from_secs(5), async {
-        let mut status = None;
-        let mut eof = false;
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        while let Some(message) = channel.wait().await {
-            match message {
-                ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
-                ChannelMsg::ExtendedData { data, ext: 1 } => stderr.extend_from_slice(&data),
-                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
-                ChannelMsg::Eof => eof = true,
-                ChannelMsg::Close if eof && status.is_some() => {
-                    session.finish().await?;
-                    return Ok((status.unwrap(), stdout, stderr));
-                }
-                ChannelMsg::Close => bail!("SSH closed before exit status and EOF"),
-                _ => {}
-            }
-        }
-        bail!("SSH closed before completion")
-    })
-    .await?
-}
-
 #[tokio::test]
 async fn ssh_carries_git_output_stderr_and_nonzero_exit_without_wire_frames() -> Result<()> {
-    let f = Fixture::new()?;
+    let f = Fixture::registered()?;
     let (stream, _stop, task) = f.start();
     let session = connect(stream, &f.guest, &f.endpoint).await?;
     let channel = session.exec(GitService::UploadPack, false).await?;
@@ -104,7 +46,7 @@ async fn ssh_carries_git_output_stderr_and_nonzero_exit_without_wire_frames() ->
 #[tokio::test]
 async fn host_git_speaks_protocol_v2_only_when_the_guest_asks_for_it() -> Result<()> {
     for requested in [true, false] {
-        let f = Fixture::new()?;
+        let f = Fixture::registered()?;
         let (stream, _stop, task) = f.start();
         let session = connect(stream, &f.guest, &f.endpoint).await?;
         let channel = session.exec(GitService::UploadPack, requested).await?;
@@ -118,7 +60,7 @@ async fn host_git_speaks_protocol_v2_only_when_the_guest_asks_for_it() -> Result
 
 #[tokio::test]
 async fn guest_learns_from_the_authenticated_host_whether_it_advertises() -> Result<()> {
-    let f = Fixture::new()?;
+    let f = Fixture::registered()?;
     let (stream, _stop, task) = f.start();
     let session = connect(stream, &f.guest, &f.endpoint).await?;
     assert_eq!(
@@ -141,8 +83,8 @@ async fn guest_learns_from_the_authenticated_host_whether_it_advertises() -> Res
 
 #[tokio::test]
 async fn changed_ssh_host_key_is_rejected_even_when_enrollment_key_matches() -> Result<()> {
-    let f = Fixture::new()?;
-    let guest = Device::open(f._dir.path().join("other-guest"), None)?;
+    let f = Fixture::registered()?;
+    let guest = Device::open(f.directory.path().join("other-guest"), None)?;
     let mut pinned = f.host.peer().clone();
     pinned.ssh_key = f.guest.peer().ssh_key;
     TrustStore::new(guest.root().into()).pin(&f.endpoint, &pinned)?;
@@ -161,7 +103,7 @@ async fn changed_ssh_host_key_is_rejected_even_when_enrollment_key_matches() -> 
 
 #[tokio::test]
 async fn ssh_authentication_is_bound_to_the_registered_repository() -> Result<()> {
-    let f = Fixture::new()?;
+    let f = Fixture::registered()?;
     let mut wrong = f.endpoint.clone();
     wrong.share = ShareId::generate();
     TrustStore::new(f.guest.root().into()).pin(&wrong, f.host.peer())?;
@@ -180,7 +122,7 @@ async fn ssh_authentication_is_bound_to_the_registered_repository() -> Result<()
 
 #[tokio::test]
 async fn revoked_devices_cannot_authenticate_or_start_a_new_exec() -> Result<()> {
-    let f = Fixture::new()?;
+    let f = Fixture::registered()?;
     let (stream, _stop, task) = f.start();
     let session = connect(stream, &f.guest, &f.endpoint).await?;
     f.share.revoke(&f.guest.peer().id())?;
@@ -200,9 +142,9 @@ async fn revoked_devices_cannot_authenticate_or_start_a_new_exec() -> Result<()>
 
 #[tokio::test]
 async fn device_id_and_display_name_cannot_substitute_for_the_ssh_private_key() -> Result<()> {
-    let f = Fixture::new()?;
+    let f = Fixture::registered()?;
     let stranger = Device::open(
-        f._dir.path().join("stranger"),
+        f.directory.path().join("stranger"),
         Some(f.guest.peer().name.clone()),
     )?;
     let (stream, _stop, task) = f.start();
@@ -243,7 +185,7 @@ async fn refusal(channel: &mut Channel<russh::client::Msg>) -> Result<String> {
 
 #[tokio::test]
 async fn wrong_share_shell_forwarding_and_extra_channels_are_refused() -> Result<()> {
-    let f = Fixture::new()?;
+    let f = Fixture::registered()?;
     let (stream, _stop, task) = f.start();
     let session = connect(stream, &f.guest, &f.endpoint).await?;
     assert!(
@@ -297,7 +239,7 @@ async fn wrong_share_shell_forwarding_and_extra_channels_are_refused() -> Result
 
 #[tokio::test]
 async fn revocation_after_exec_allows_the_authorized_transfer_to_finish() -> Result<()> {
-    let f = Fixture::new()?;
+    let f = Fixture::registered()?;
     let (stream, _stop, task) = f.start();
     let session = connect(stream, &f.guest, &f.endpoint).await?;
     let channel = session.exec(GitService::UploadPack, false).await?;
@@ -309,7 +251,7 @@ async fn revocation_after_exec_allows_the_authorized_transfer_to_finish() -> Res
 
 #[tokio::test]
 async fn stop_cancels_authenticated_connections_waiting_for_exec() -> Result<()> {
-    let f = Fixture::new()?;
+    let f = Fixture::registered()?;
     let (stream, stop, task) = f.start();
     let session = connect(stream, &f.guest, &f.endpoint).await?;
     stop.send(Shutdown::Drain)?;
@@ -327,7 +269,7 @@ async fn stop_cancels_authenticated_connections_waiting_for_exec() -> Result<()>
 
 #[tokio::test]
 async fn buffered_radio_bridge_delivers_final_ssh_close_before_it_is_dropped() -> Result<()> {
-    let f = Fixture::new()?;
+    let f = Fixture::registered()?;
     let (a, b) = tokio::io::duplex(67);
     let (_stop, shutdown) = watch::channel(Shutdown::Running);
     let host = f.host.clone();
@@ -355,7 +297,7 @@ async fn buffered_radio_bridge_delivers_final_ssh_close_before_it_is_dropped() -
 
 #[tokio::test]
 async fn abort_stops_an_active_git_session_and_its_ssh_transport() -> Result<()> {
-    let f = Fixture::new()?;
+    let f = Fixture::registered()?;
     let (stream, stop, task) = f.start();
     let session = connect(stream, &f.guest, &f.endpoint).await?;
     let mut channel = session.exec(GitService::UploadPack, false).await?;
@@ -461,7 +403,7 @@ fn run_clock() -> tokio::task::JoinHandle<()> {
 
 #[tokio::test]
 async fn a_silent_link_ends_git_on_both_sides_within_five_minutes() -> Result<()> {
-    let f = Fixture::new()?;
+    let f = Fixture::registered()?;
     let (muted, session, mut channel, _stop, task) = idle_git_session(&f).await?;
     muted.store(true, Ordering::Release);
     let start = tokio::time::Instant::now();
@@ -490,7 +432,7 @@ async fn a_silent_link_ends_git_on_both_sides_within_five_minutes() -> Result<()
 
 #[tokio::test]
 async fn a_quiet_but_healthy_link_is_never_closed() -> Result<()> {
-    let f = Fixture::new()?;
+    let f = Fixture::registered()?;
     let (_muted, session, mut channel, _stop, task) = idle_git_session(&f).await?;
     // For example, a receive hook that runs for an hour.
     let clock = run_clock();
@@ -538,7 +480,7 @@ async fn blocked_output_fails_only_when_it_makes_no_progress_at_all() -> Result<
 
 #[tokio::test]
 async fn premature_channel_close_cancels_git_without_waiting_for_more_input() -> Result<()> {
-    let f = Fixture::new()?;
+    let f = Fixture::registered()?;
     let (stream, _stop, task) = f.start();
     let session = connect(stream, &f.guest, &f.endpoint).await?;
     let channel = session.exec(GitService::UploadPack, false).await?;
@@ -559,11 +501,11 @@ async fn openssh_client_can_execute_the_git_service_with_a_pinned_host_key() -> 
             result?;
         }
     }
-    let f = Fixture::new()?;
+    let f = Fixture::registered()?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let key_path = f._dir.path().join("id_ed25519");
-    let hosts_path = f._dir.path().join("known_hosts");
+    let key_path = f.directory.path().join("id_ed25519");
+    let hosts_path = f.directory.path().join("known_hosts");
     let private = f
         .guest
         .ssh_private_key()
