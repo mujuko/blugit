@@ -13,12 +13,6 @@ pub(super) const ACCEPTED: &[u8] = b"registered";
 pub(super) const ACK: &[u8] = b"registration saved";
 pub(super) const DONE: &[u8] = b"registration complete";
 
-// Reasons in `Response::Rejected`. These texts are part of the protocol: guests
-// recognize them, and 1.0.x guests show them as they are. A separate code cannot
-// be added, because those guests refuse a response with an unknown field.
-pub(super) const WRONG_SHARE: &str = "share ID does not match the hosted repository";
-pub(super) const BUSY: &str = "another registration is pending";
-
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Operation {
@@ -42,7 +36,27 @@ pub(super) struct Reply {
 #[serde(tag = "status", deny_unknown_fields)]
 pub(super) enum Response {
     Ready { reply: Reply },
-    Rejected { reason: String },
+    Rejected { code: Refusal },
+}
+/// Why a host turns a guest away before the handshake. Only the code is sent, so
+/// the message can be reworded freely.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    WrongShare,
+    RegistrationPending,
+}
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::WrongShare => {
+                "host refused the request: share ID does not match the hosted repository"
+            }
+            Self::RegistrationPending => {
+                "host refused the request: another registration is pending; try again later"
+            }
+        })
+    }
 }
 pub(super) fn transcript(request: &Request, reply: &Reply) -> anyhow::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(

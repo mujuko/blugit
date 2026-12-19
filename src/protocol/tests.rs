@@ -193,13 +193,9 @@ async fn wrong_repository_or_changed_host_keys_never_prompt_or_overwrite() -> Re
     Ok(())
 }
 
-/// The JSON is written out because released versions send and expect exactly this.
+/// The codes are written out because renaming one would break other versions.
 #[tokio::test]
-async fn refusals_are_exchanged_as_in_released_versions() -> Result<()> {
-    let wrong_share =
-        br#"{"status":"Rejected","reason":"share ID does not match the hosted repository"}"#;
-    let busy = br#"{"status":"Rejected","reason":"another registration is pending"}"#;
-
+async fn refusals_are_sent_as_codes_that_the_guest_can_act_on() -> Result<()> {
     let f = Fixture::new()?;
     let (server, _notices) = f.server();
     let refusal = async |share: ShareId| {
@@ -214,17 +210,28 @@ async fn refusals_are_exchanged_as_in_released_versions() -> Result<()> {
         assert!(server.accept(Box::new(a)).await.is_err());
         framing::receive(&mut guest).await
     };
-    assert_eq!(refusal(ShareId::generate()).await?, wrong_share);
-    let pending = server.slot.try_acquire()?;
-    assert_eq!(refusal(f.share.id()).await?, busy);
-    drop(pending);
-
-    for (response, is_wrong_share) in [(&wrong_share[..], true), (&busy[..], false)] {
+    let wrong_share = refusal(ShareId::generate()).await?;
+    let slot = server.slot.try_acquire()?;
+    let pending = refusal(f.share.id()).await?;
+    drop(slot);
+    for (sent, code, refusal) in [
+        (wrong_share, "wrong_share", Refusal::WrongShare),
+        (
+            pending,
+            "registration_pending",
+            Refusal::RegistrationPending,
+        ),
+    ] {
+        let json: serde_json::Value = serde_json::from_slice(&sent)?;
+        assert_eq!(
+            json,
+            serde_json::json!({"status": "Rejected", "code": code})
+        );
         let (a, b) = tokio::io::duplex(4096);
         let (mut host, mut guest): (Connection, Connection) = (Box::new(a), Box::new(b));
-        framing::send(&mut host, response).await?;
+        framing::send(&mut host, &sent).await?;
         let error = reply(&mut guest, None).await.err().context("accepted")?;
-        assert_eq!(error.is::<WrongShare>(), is_wrong_share, "{error:#}");
+        assert_eq!(error.downcast_ref(), Some(&refusal));
     }
     Ok(())
 }

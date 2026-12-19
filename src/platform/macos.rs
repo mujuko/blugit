@@ -141,10 +141,21 @@ async fn line(output: &mut BufReader<tokio::net::UnixStream>) -> Result<String> 
         "Bluetooth helper exited; check Bluetooth permissions and the radio"
     );
     let value = value.trim_end();
-    if let Some(error) = value.strip_prefix("ERROR\t") {
-        bail!("Bluetooth helper: {error}");
+    if let Some(error) = helper_error(value) {
+        return Err(error);
     }
     Ok(value.into())
+}
+
+/// The helper reports a failure as `ERROR`, a code to act on and a message to
+/// show, separated by tabs.
+fn helper_error(line: &str) -> Option<anyhow::Error> {
+    let (code, message) = line.strip_prefix("ERROR\t")?.split_once('\t')?;
+    let error = anyhow::anyhow!("Bluetooth helper: {message}");
+    Some(match code {
+        "host-unreachable" => error.context(HostUnreachable),
+        _ => error,
+    })
 }
 
 pub async fn local_address() -> Result<Address> {
@@ -163,8 +174,8 @@ fn parse_discovery_channels(bytes: &[u8]) -> Result<Vec<Channel>> {
         .strip_suffix('\n')
         .context("incomplete SDP helper response")?;
     ensure!(!line.contains(['\n', '\r']), "unexpected SDP helper output");
-    if let Some(error) = line.strip_prefix("ERROR\t") {
-        bail!("Bluetooth SDP helper: {error}");
+    if let Some(error) = helper_error(line) {
+        return Err(error);
     }
     let mut fields = line.split('\t');
     ensure!(
@@ -306,10 +317,10 @@ async fn accept_stream(
             let length = result?;
             ensure!(length > 0, "Bluetooth helper exited while listening");
             ensure!(length < 4096, "invalid Bluetooth helper response while listening");
-            if let Some(error) = message.trim_end().strip_prefix("ERROR\t") {
-                bail!("Bluetooth helper: {error}");
-            }
-            bail!("unexpected Bluetooth helper response while listening: {}", message.trim_end());
+            let message = message.trim_end();
+            Err(helper_error(message).unwrap_or_else(|| {
+                anyhow::anyhow!("unexpected Bluetooth helper response while listening: {message}")
+            }))
         }
         result = socket.accept() => Ok(result?.0),
     }
@@ -325,19 +336,6 @@ impl Listener {
             _directory: self.directory.clone(),
         }))
     }
-}
-
-/// How `native/macos.m` reports that it cannot open the link to the device. The
-/// helper sends no separate code, because any change to its binary can make macOS
-/// ask for the Bluetooth permission again.
-const LINK_FAILURE: &str = "Baseband connection failed";
-
-/// The helper opens the link to the device before any RFCOMM channel on it.
-fn connect_error(error: anyhow::Error) -> anyhow::Error {
-    if error.to_string().contains(LINK_FAILURE) {
-        return error.context(HostUnreachable);
-    }
-    error
 }
 
 pub async fn connect(endpoint: &Contact) -> Result<Connection> {
@@ -357,9 +355,7 @@ pub async fn connect(endpoint: &Contact) -> Result<Connection> {
         line(&mut output).await.context(RadioUnavailable)? == "POWER",
         "Bluetooth initialization failed"
     );
-    let ready = tokio::time::timeout(Duration::from_secs(30), line(&mut output))
-        .await?
-        .map_err(connect_error)?;
+    let ready = tokio::time::timeout(Duration::from_secs(30), line(&mut output)).await??;
     ensure!(ready == "READY", "Bluetooth connection failed");
     let (stream, _) = socket.accept().await?;
     // The control socket also lets the native helper detect parent termination.
@@ -415,18 +411,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_failed_link_to_the_device_means_that_the_host_is_unreachable() {
-        use super::{HostUnreachable, LINK_FAILURE, connect_error};
-        let helper = include_str!("../../native/macos.m");
-        let report = format!("Fail([NSString stringWithFormat:@\"{LINK_FAILURE}: ");
-        assert_eq!(helper.matches(&report).count(), 1);
-        let unreachable = |report| {
-            connect_error(anyhow::anyhow!("Bluetooth helper: {report}")).is::<HostUnreachable>()
-        };
-        assert!(unreachable(format!("{LINK_FAILURE}: 0xe00002bc")));
-        assert!(!unreachable(
-            "RFCOMM connection failed: 0xe00002bc (channel 7)".into()
-        ));
+    fn helper_failures_are_told_apart_by_their_code_and_not_by_their_message() {
+        use super::{HostUnreachable, helper_error};
+        let unreachable = helper_error("ERROR\thost-unreachable\tno link").unwrap();
+        assert!(unreachable.is::<HostUnreachable>());
+        assert!(format!("{unreachable:#}").ends_with("no link"));
+        let other = helper_error("ERROR\tgeneral\thost-unreachable").unwrap();
+        assert!(!other.is::<HostUnreachable>());
+        assert!(helper_error("READY").is_none());
     }
 
     #[test]
@@ -550,7 +542,7 @@ mod tests {
     #[test]
     fn discovery_control_response_preserves_order_and_rejects_invalid_candidates() {
         assert!(
-            super::parse_discovery_channels(b"ERROR\tpermission denied\n")
+            super::parse_discovery_channels(b"ERROR\tgeneral\tpermission denied\n")
                 .unwrap_err()
                 .to_string()
                 .contains("permission denied")
@@ -827,7 +819,7 @@ mod tests {
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let listener = tokio::net::UnixListener::bind(directory.path().join("listener"))?;
-        for notification in [Some("ERROR\tBluetooth stopped\n"), None] {
+        for notification in [Some("ERROR\tgeneral\tBluetooth stopped\n"), None] {
             let (reader, mut helper) = tokio::net::UnixStream::pair()?;
             let mut output = tokio::io::BufReader::new(reader);
             if let Some(notification) = notification {

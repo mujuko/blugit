@@ -134,7 +134,7 @@ pub async fn enroll(
     )
     .await
     .map_err(|error| {
-        if error.is::<protocol::WrongShare>() {
+        if error.downcast_ref() == Some(&protocol::Refusal::WrongShare) {
             return error.context(format!(
                 "name {name} is registered to another repository of this host; choose a different name, or run blugit forget {name} to reuse it"
             ));

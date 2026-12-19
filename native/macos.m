@@ -208,15 +208,21 @@ int blugit_spawn(const char *executable, char *const *arguments, int output, pid
     return error;
 }
 
-static void Fail(NSString *message) {
+// What Rust has to know about a failure. The message is only shown to the user.
+static const char * const FailureGeneral = "general";
+static const char * const FailureHostUnreachable = "host-unreachable";
+
+static void FailWithCode(const char *code, NSString *message) {
     fprintf(stderr, "blugit Bluetooth: %s\n", message.UTF8String);
     // stdout is the private control socket. Preserve the actual failure for
     // Rust instead of turning every helper exit into a permissions/radio error.
     NSString *oneLine = [[message stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
         stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
-    printf("ERROR\t%s\n", oneLine.UTF8String);
+    printf("ERROR\t%s\t%s\n", code, oneLine.UTF8String);
     exit(1);
 }
+
+static void Fail(NSString *message) { FailWithCode(FailureGeneral, message); }
 
 @interface PowerDelegate : NSObject <CBCentralManagerDelegate>
 @end
@@ -1195,8 +1201,8 @@ int blugit_macos_main(int argc, const char **argv) {
             IOBluetoothDevice *device = [IOBluetoothDevice deviceWithAddressString:@(argv[1])];
             if (!device) Fail(@"Invalid remote Bluetooth address");
             IOReturn status = [device openConnection];
-            // src/platform/macos.rs recognizes this text as LINK_FAILURE.
-            if (status != kIOReturnSuccess) Fail([NSString stringWithFormat:@"Baseband connection failed: 0x%x", status]);
+            // This link is opened before any RFCOMM channel on the device.
+            if (status != kIOReturnSuccess) FailWithCode(FailureHostUnreachable, [NSString stringWithFormat:@"Baseband connection failed: 0x%x", status]);
             Bridge *bridge = [Bridge new];
             IOBluetoothRFCOMMChannel *channel = nil;
             status = [device openRFCOMMChannelSync:&channel withChannelID:(BluetoothRFCOMMChannelID)number delegate:bridge];

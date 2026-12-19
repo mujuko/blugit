@@ -13,6 +13,7 @@ use crate::{
     storage::{Device, ShareStore, TrustStore},
 };
 use anyhow::{Context, Result, bail, ensure};
+pub use messages::Refusal;
 use messages::{MAGIC, Operation, Reply, Request, Response};
 use rand::{Rng, rand_core::UnwrapErr, rngs::SysRng};
 use std::{sync::Arc, time::Duration};
@@ -32,15 +33,6 @@ pub struct EnrollmentNotice {
     pub decision: oneshot::Sender<bool>,
 }
 pub type Notify = Arc<dyn Fn(EnrollmentNotice) + Send + Sync>;
-
-/// Refusal of a registration for a repository other than the one being hosted.
-#[derive(Debug)]
-pub struct WrongShare;
-impl std::fmt::Display for WrongShare {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("host refused the request: share ID does not match the hosted repository")
-    }
-}
 
 pub struct Server {
     device: Device,
@@ -69,11 +61,11 @@ impl Server {
         .context("initial registration request timed out")??;
         request.peer.validate()?;
         if request.share.is_some_and(|id| id != self.share.id()) {
-            reject(&mut stream, messages::WRONG_SHARE).await?;
+            reject(&mut stream, Refusal::WrongShare).await?;
             bail!("wrong repository requested");
         }
         let Ok(_slot) = self.slot.try_acquire() else {
-            reject(&mut stream, messages::BUSY).await?;
+            reject(&mut stream, Refusal::RegistrationPending).await?;
             bail!("another registration is pending");
         };
         let mut nonce = [0; 16];
@@ -175,24 +167,12 @@ async fn reply(stream: &mut Connection, expected_share: Option<ShareId>) -> Resu
             );
             Ok(reply)
         }
-        Response::Rejected { reason } if reason == messages::WRONG_SHARE => {
-            Err(anyhow::Error::msg(WrongShare))
-        }
-        Response::Rejected { reason } => bail!("host refused the request: {reason:?}"),
+        Response::Rejected { code } => Err(anyhow::Error::msg(code)),
     }
 }
-async fn reject(stream: &mut Connection, reason: &str) -> Result<()> {
-    timeout(
-        HANDSHAKE_TIMEOUT,
-        framing::send_json(
-            stream,
-            &Response::Rejected {
-                reason: reason.into(),
-            },
-        ),
-    )
-    .await??;
-    Ok(())
+async fn reject(stream: &mut Connection, code: Refusal) -> Result<()> {
+    let response = Response::Rejected { code };
+    timeout(HANDSHAKE_TIMEOUT, framing::send_json(stream, &response)).await?
 }
 
 pub async fn enroll(stream: Connection, device: &Device, endpoint: &Endpoint) -> Result<Peer> {

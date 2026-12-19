@@ -36,7 +36,7 @@ WindowsとLinuxのホストは広告を出さないため、照会しても候�
 | OS | 端末の応答なし | 自分のPCのBluetoothが使えない |
 |---|---|---|
 | Windows | `WSAETIMEDOUT` | ソケットを作れない、またはアダプターが見つからない |
-| macOS | 補助プロセスの `Baseband connection failed` | 補助プロセスが初期化を完了できない |
+| macOS | 補助プロセスが返す失敗コード `host-unreachable` | 補助プロセスが初期化を完了できない |
 | Linux | `EHOSTDOWN` | `EHOSTUNREACH`・`ENETDOWN` |
 
 Windowsの `WSAEHOSTDOWN` は名前と異なり、[端末がRFCOMMの番号を拒否したことを示す](https://learn.microsoft.com/en-us/windows/win32/bluetooth/bluetooth-and-connect)ため、探索を続ける。
