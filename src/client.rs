@@ -6,6 +6,26 @@ use crate::{
     storage::{Alias, AliasStore, Device, TrustStore},
 };
 use anyhow::{Context, Result};
+use std::{future::Future, time::Duration};
+
+const RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// A host that has just closed a registration can refuse the next radio
+/// connection for a moment. Only the dial is repeated, never a registration.
+async fn dial_with_retry<T, F, Fut>(mut dial: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    match dial().await {
+        Err(error) if !error.is::<platform::RadioUnavailable>() => {
+            eprintln!("Could not connect ({error:#}). Trying once more...");
+            tokio::time::sleep(RETRY_DELAY).await;
+            dial().await
+        }
+        result => result,
+    }
+}
 
 pub async fn connect(name: &Alias) -> Result<crate::ssh::Session> {
     let device = Device::open(Device::default_root()?, None)?;
@@ -62,7 +82,7 @@ pub async fn enroll(
             "name {name} is already bound to another host; choose a different name"
         );
     }
-    let stream = platform::connect(&contact)
+    let stream = dial_with_retry(|| platform::connect(&contact))
         .await
         .context("connect Bluetooth transport")?;
     let (endpoint, host) = protocol::enroll_at(
@@ -103,6 +123,33 @@ mod tests {
             .context("unknown name accepted")?;
         assert!(error.to_string().contains("not registered on this device"));
         Ok(())
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_dial_is_repeated_once_unless_the_local_radio_is_unavailable() {
+        for (failures, expected_dials, succeeds) in [(0, 1, true), (1, 2, true), (2, 2, false)] {
+            let mut dials = 0;
+            let result = dial_with_retry(|| {
+                dials += 1;
+                let failed = dials <= failures;
+                async move {
+                    anyhow::ensure!(!failed, "refused");
+                    Ok(())
+                }
+            })
+            .await;
+            assert_eq!((dials, result.is_ok()), (expected_dials, succeeds));
+        }
+        let mut dials = 0;
+        let error = dial_with_retry(|| {
+            dials += 1;
+            async {
+                Err::<(), _>(anyhow::anyhow!("powered off").context(platform::RadioUnavailable))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(dials, 1);
+        assert!(format!("{error:#}").contains("turn it on"));
     }
     #[tokio::test]
     async fn existing_name_cannot_be_enrolled_on_a_different_host() -> Result<()> {

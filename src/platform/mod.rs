@@ -29,6 +29,15 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux as native;
 pub use native::Listener;
+/// Attached when this device's own radio cannot be used, so that dialing again,
+/// or dialing another channel, cannot help.
+#[derive(Debug)]
+pub struct RadioUnavailable;
+impl std::fmt::Display for RadioUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Bluetooth is not available on this device; turn it on and allow access to it")
+    }
+}
 #[async_trait]
 pub trait Acceptor: Send {
     async fn accept(&mut self) -> Result<Connection>;

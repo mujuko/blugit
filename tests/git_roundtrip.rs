@@ -225,6 +225,55 @@ impl Harness {
     }
 }
 
+/// Forward every connection on `listener` to the host.
+fn relay(listener: std::net::TcpListener, target: String) {
+    std::thread::spawn(move || {
+        for guest in listener.incoming().map_while(Result::ok) {
+            let host = std::net::TcpStream::connect(&target).unwrap();
+            for (mut from, mut to) in [
+                (guest.try_clone().unwrap(), host.try_clone().unwrap()),
+                (host, guest),
+            ] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn join_retries_a_refused_connection_without_asking_the_user_to_start_over() {
+    let h = Harness::new();
+    // Nothing listens here until the guest has reported its first failure.
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut guest = Command::new(env!("CARGO_BIN_EXE_blugit"))
+        .arg("--state-dir")
+        .arg(&h.guest_state)
+        .args(["join", &h.host.code, "demo"])
+        .env("BLUGIT_TEST_ADDR", address.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut errors = BufReader::new(guest.stderr.take().unwrap());
+    let mut first = String::new();
+    errors.read_line(&mut first).unwrap();
+    assert!(first.contains("Trying once more"), "{first}");
+    relay(
+        std::net::TcpListener::bind(address).unwrap(),
+        h.host.address.clone(),
+    );
+    h.host.respond("y");
+    assert!(guest.wait().unwrap().success());
+    assert!(h.guest_state.join("aliases/alias-demo.json").exists());
+}
+
 #[test]
 fn approval_is_scoped_to_one_connection_and_eof_denies() {
     let h = Harness::new();

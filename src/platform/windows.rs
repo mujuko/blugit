@@ -1,5 +1,5 @@
 //! Winsock RFCOMM with automatic or explicit channel allocation.
-use super::Connection;
+use super::{Connection, RadioUnavailable};
 use crate::endpoint::{Address, Channel, Contact};
 use anyhow::{Context, Result, ensure};
 use socket2::{Domain, Protocol, SockAddr, SockAddrStorage, Socket, Type};
@@ -50,8 +50,8 @@ pub async fn connect(endpoint: &Contact) -> Result<Connection> {
 }
 pub async fn connect_with_timeout(endpoint: &Contact, budget: Duration) -> Result<Connection> {
     let endpoint = *endpoint;
-    let socket = tokio::task::spawn_blocking(move || -> Result<Socket> {
-        let socket = socket()?;
+    let connected = tokio::task::spawn_blocking(move || -> Result<Socket> {
+        let socket = socket().context(RadioUnavailable)?;
         socket
             .connect_timeout(
                 &address(endpoint.address, u32::from(endpoint.channel.get())),
@@ -60,8 +60,12 @@ pub async fn connect_with_timeout(endpoint: &Contact, budget: Duration) -> Resul
             .context("Bluetooth connection failed; check the host address and channel")?;
         Ok(socket)
     })
-    .await??;
-    asynchronous(socket)
+    .await?;
+    match connected {
+        Ok(socket) => asynchronous(socket),
+        Err(error) if local_address().await.is_err() => Err(error.context(RadioUnavailable)),
+        Err(error) => Err(error),
+    }
 }
 pub async fn local_address() -> Result<Address> {
     tokio::task::spawn_blocking(|| -> Result<Address> {

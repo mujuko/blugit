@@ -14,7 +14,7 @@
 - 2台のPCを近づけてみてください。
 - macOS では、初回や更新後に Bluetooth の利用許可を求められることがあります。許可しないと接続できません。
 - ホストが共有を再開した直後は、ゲストが接続口を探し直すため、最初の接続に時間がかかることがあります（[講座：共有を再開する](/guide/#restart)）。
-- 登録を断った直後や権限を取り消した直後に Bluetooth の接続エラーが出た場合は、少し待って同じ接続コードで再申請してください。
+- 登録を断った直後や権限を取り消した直後は、Bluetooth の接続が一時的に失敗することがあります。`blugit join` は `Trying once more` と表示して自動で1回だけ再試行します。それでも失敗したら、少し待って同じ接続コードで再申請してください。
 
 ### 承認を待っている・期限が切れた
 
@@ -67,6 +67,7 @@ blugit のメッセージは英語で表示されます。表示されたメッ�
 | `host requires a bare repository: git init --bare <path>` | 共有できるのは bare リポジトリだけです。[講座：ホスト①](/guide/#host)の手順で作ってください |
 | `another blugit process holds …` | このPCで、すでに別の `blugit host` が動いています。先にそちらを止めてください |
 | `bind RFCOMM channel; omit --channel for automatic allocation` | `--channel` で指定した番号が使用中です。別の番号にするか、`--channel` を外してください |
+| `Bluetooth is not available on this device` | このPCの Bluetooth が使えません。Bluetooth をオンにし、OS の利用許可も確かめてください |
 | `Bluetooth is switched off` | Bluetooth がオフになっています（Linux）。オンにしてください |
 | `connect to BlueZ; is bluetoothd running?` | Bluetooth のサービスが動いていません（Linux）。BlueZ が入っていて、起動しているか確かめてください |
 | `Bluetooth connection failed; check the host address and channel` | ホストにつながりませんでした。ホストが共有中か、Bluetooth がオンか、距離が離れすぎていないか確かめてください |

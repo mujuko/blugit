@@ -1,7 +1,7 @@
 //! A bundled child owns IOBluetooth's main run loop and permission identity.
 //! The application and Git protocol are Rust; native callbacks bridge local
 //! Unix sockets to RFCOMM without opening any IP listener.
-use super::Connection;
+use super::{Connection, RadioUnavailable};
 use crate::endpoint::{Address, Channel, Contact};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -338,8 +338,10 @@ pub async fn connect(endpoint: &Contact) -> Result<Connection> {
         path.to_str().context("socket path is not UTF-8")?.into(),
     ])
     .await?;
+    // The helper answers POWER only after the local radio and its permission
+    // are ready; every earlier failure is about this device, not the host.
     ensure!(
-        line(&mut output).await? == "POWER",
+        line(&mut output).await.context(RadioUnavailable)? == "POWER",
         "Bluetooth initialization failed"
     );
     ensure!(
