@@ -124,9 +124,14 @@ struct Harness {
     guest_state: PathBuf,
     helper_path: std::ffi::OsString,
     host: RunningHost,
+    /// What each channel on the host device leads to, if not only the host on 7.
     routes: Option<String>,
     /// Channels that an SDP query would return, as a JSON list.
     adverts: &'static str,
+}
+/// A host device on which only channel 7 is in use.
+fn route(address: &str) -> String {
+    serde_json::json!({ "7": address }).to_string()
 }
 impl Harness {
     fn new() -> Self {
@@ -200,12 +205,17 @@ impl Harness {
             .arg("join")
             .arg(&host.code)
             .arg(name)
-            .env("BLUGIT_TEST_ADDR", &host.address)
+            .env("BLUGIT_TEST_ROUTES", route(&host.address))
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         command
+    }
+    fn routes(&self) -> String {
+        self.routes
+            .clone()
+            .unwrap_or_else(|| route(&self.host.address))
     }
     fn git(&self, cwd: &Path, args: &[&OsStr]) -> Output {
         self.git_command(cwd, args).output().unwrap()
@@ -221,7 +231,7 @@ impl Harness {
             .args(args)
             .env("PATH", &self.helper_path)
             .env("BLUGIT_HOME", &self.guest_state)
-            .env("BLUGIT_TEST_ADDR", &self.host.address)
+            .env("BLUGIT_TEST_ROUTES", self.routes())
             .env("BLUGIT_TEST_ADVERTS", self.adverts)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env(
@@ -233,14 +243,6 @@ impl Harness {
             .env("GIT_COMMITTER_NAME", "Blugit Test")
             .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
             .env("GIT_TERMINAL_PROMPT", "0");
-        match &self.routes {
-            Some(routes) => {
-                c.env("BLUGIT_TEST_ROUTES", routes);
-            }
-            None => {
-                c.env_remove("BLUGIT_TEST_ROUTES");
-            }
-        }
         c
     }
     fn ok(&self, cwd: &Path, args: &[&str]) -> Vec<u8> {
@@ -301,7 +303,7 @@ fn join_retries_a_refused_connection_without_asking_the_user_to_start_over() {
         .arg("--state-dir")
         .arg(&h.guest_state)
         .args(["join", &h.host.code, "demo"])
-        .env("BLUGIT_TEST_ADDR", address.to_string())
+        .env("BLUGIT_TEST_ROUTES", route(&address.to_string()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -382,7 +384,7 @@ fn existing_name_keeps_its_repository_when_host_switches_shares() {
         .arg("--state-dir")
         .arg(&h.guest_state)
         .args(["join", &h.host.code, "Demo"])
-        .env("BLUGIT_TEST_ADDR", &h.host.address)
+        .env("BLUGIT_TEST_ROUTES", route(&h.host.address))
         .output()
         .unwrap();
     assert!(!rejected.status.success());
@@ -951,11 +953,7 @@ fn ctrl_c_drains_git_instead_of_interrupting_its_receive_hook() {
         .args(["push", "origin", "HEAD:refs/heads/main"])
         .env("PATH", &h.helper_path)
         .env("BLUGIT_HOME", &h.guest_state)
-        .env("BLUGIT_TEST_ADDR", &h.host.address)
-        .env(
-            "BLUGIT_TEST_ROUTES",
-            serde_json::json!({"7":h.host.address}).to_string(),
-        )
+        .env("BLUGIT_TEST_ROUTES", route(&h.host.address))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

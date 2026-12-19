@@ -3,6 +3,7 @@ use crate::{
     endpoint::{Address, Contact, Endpoint},
     model::Peer,
     platform, protocol,
+    resolver::{self, Dial},
     storage::{Alias, AliasStore, Device, Hints, HostKeyChanged, TrustStore, Turn},
 };
 use anyhow::{Context, Result, anyhow};
@@ -83,11 +84,10 @@ async fn connect_resolved(
         platform::discovery_channels(endpoint.address).await
     };
     let (session, resolved) =
-        crate::resolver::resolve(endpoint, discovery, |candidate, probing| async move {
-            let stream = if probing {
-                platform::probe(&candidate.contact()).await
-            } else {
-                platform::connect(&candidate.contact()).await
+        resolver::resolve(endpoint, discovery, |candidate, dial| async move {
+            let stream = match dial {
+                Dial::Known => platform::connect(&candidate.contact()).await,
+                Dial::Guess => platform::probe(&candidate.contact()).await,
             }
             .context("connect Bluetooth transport")?;
             crate::ssh::connect(stream, device, &candidate)
@@ -135,7 +135,7 @@ pub async fn enroll(
         );
     }
     let _turn = take_turn(device, contact.address).await?;
-    let stream = crate::resolver::narrated(dial_with_retry(|| platform::connect(&contact)), || {
+    let stream = resolver::narrated(dial_with_retry(|| platform::connect(&contact)), || {
         eprintln!("Still connecting to the host...")
     })
     .await

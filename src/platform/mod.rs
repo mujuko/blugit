@@ -12,6 +12,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 pub type Connection = Box<dyn Stream>;
 pub const CHUNK: usize = 32768;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(not(target_os = "macos"))]
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(feature = "test-transport")]
+pub(crate) mod test_transport;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -113,15 +118,8 @@ fn allocated_channel(requested: Option<Channel>, selected: u32) -> Result<Channe
 /// that fails or takes too long is the same as a host that advertises nothing.
 pub(crate) async fn discovery_channels(address: Address) -> Vec<Channel> {
     #[cfg(feature = "test-transport")]
-    if std::env::var_os("BLUGIT_TEST_ADDR").is_some()
-        || std::env::var_os("BLUGIT_TEST_ROUTES").is_some()
-    {
-        let adverts = std::env::var("BLUGIT_TEST_ADVERTS").unwrap_or_else(|_| "[]".into());
-        let adverts: Vec<u8> = serde_json::from_str(&adverts).expect("test adverts");
-        return adverts
-            .into_iter()
-            .map(|channel| channel.try_into().expect("test channel"))
-            .collect();
+    if test_transport::selected() {
+        return test_transport::discovery_channels();
     }
     let found = match timeout(DISCOVERY_TIMEOUT, native::discovery_channels(address)).await {
         Ok(found) => found,
@@ -136,70 +134,35 @@ pub(crate) async fn discovery_channels(address: Address) -> Vec<Channel> {
 }
 pub async fn connect(endpoint: &Contact) -> Result<Connection> {
     #[cfg(feature = "test-transport")]
-    if let Some(routes) = std::env::var_os("BLUGIT_TEST_ROUTES") {
-        let routes: std::collections::BTreeMap<u8, std::net::SocketAddr> =
-            serde_json::from_str(&routes.to_string_lossy())?;
-        let address = routes
-            .get(&endpoint.channel.get())
-            .context("no test listener on this channel")?;
-        ensure!(
-            address.ip().is_loopback(),
-            "test transport must use loopback"
-        );
-        return Ok(Box::new(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                tokio::net::TcpStream::connect(address),
-            )
-            .await??,
-        ));
+    if test_transport::selected() {
+        return test_transport::connect(endpoint.channel).await;
     }
-    #[cfg(feature = "test-transport")]
-    if let Some(address) = std::env::var_os("BLUGIT_TEST_ADDR") {
-        let address: std::net::SocketAddr = address.to_string_lossy().parse()?;
-        anyhow::ensure!(
-            address.ip().is_loopback(),
-            "test transport must use loopback"
-        );
-        return Ok(Box::new(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(15),
-                tokio::net::TcpStream::connect(address),
-            )
-            .await??,
-        ));
-    }
+    // The macOS back end limits only the connection itself, because the user may
+    // first have to answer a permission prompt.
     #[cfg(target_os = "macos")]
     {
         native::connect(endpoint).await
     }
     #[cfg(not(target_os = "macos"))]
     {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            native::connect(endpoint),
-        )
-        .await?
+        timeout(CONNECT_TIMEOUT, native::connect(endpoint)).await?
     }
 }
 
 /// Short, serial probes on an already-enrolled device. The Windows native
 /// deadline also bounds its blocking connect worker, so probes cannot pile up.
 pub(crate) async fn probe(endpoint: &Contact) -> Result<Connection> {
-    let budget = std::time::Duration::from_secs(5);
     #[cfg(feature = "test-transport")]
-    if std::env::var_os("BLUGIT_TEST_ROUTES").is_some()
-        || std::env::var_os("BLUGIT_TEST_ADDR").is_some()
-    {
-        return tokio::time::timeout(budget, connect(endpoint)).await?;
+    if test_transport::selected() {
+        return test_transport::connect(endpoint.channel).await;
     }
     #[cfg(windows)]
     {
-        native::connect_with_timeout(endpoint, budget).await
+        native::connect_with_timeout(endpoint, PROBE_TIMEOUT).await
     }
     #[cfg(not(windows))]
     {
-        tokio::time::timeout(budget, native::connect(endpoint)).await?
+        timeout(PROBE_TIMEOUT, native::connect(endpoint)).await?
     }
 }
 

@@ -320,33 +320,17 @@ pub async fn run() -> Result<u8> {
         }
         #[cfg(feature = "test-transport")]
         Command::TestHost { repository } => {
-            use async_trait::async_trait;
-            struct Tcp(tokio::net::TcpListener);
-            #[async_trait]
-            impl platform::Acceptor for Tcp {
-                async fn accept(&mut self) -> Result<platform::Connection> {
-                    Ok(Box::new(self.0.accept().await?.0))
-                }
-                async fn reopen(&mut self) -> Result<()> {
-                    Ok(())
-                }
-            }
+            use platform::test_transport::Listener;
             let repository = git::validate_repository(&repository).await?;
             let device = Device::open(root, None)?;
             let _lock = FileLock::acquire_now(&device.root().join("hosting.lock"))?;
             let share = ShareStore::register(device.root().into(), &repository)?;
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-            let code = ConnectionCode(Contact {
-                address: "AA:BB:CC:DD:EE:FF".parse()?,
-                channel: Channel::try_from(7)?,
-            });
-            println!(
-                "TEST_ADDR={}\nCONNECTION_CODE={code}",
-                listener.local_addr()?
-            );
+            let listener = Listener::bind().await?;
+            let code = ConnectionCode(Listener::contact());
+            println!("TEST_ADDR={}\nCONNECTION_CODE={code}", listener.address()?);
             let (rx, signals) = signals();
             let result = server::run(
-                Tcp(listener),
+                listener,
                 Arc::new(Host::new(device, share, approvals(&repository)?)),
                 rx,
             )

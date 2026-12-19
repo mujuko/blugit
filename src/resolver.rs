@@ -10,10 +10,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
     time::Duration,
 };
-use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
-const CACHED_TIMEOUT: Duration = Duration::from_secs(45);
-const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(15);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(120);
 const UNREACHABLE_RETRY_DELAY: Duration = Duration::from_secs(2);
 const FIRST_NOTICE: Duration = Duration::from_secs(3);
@@ -58,15 +56,34 @@ fn is_final(error: &anyhow::Error) -> bool {
     error.is::<AccessRefused>() || error.is::<RadioUnavailable>()
 }
 
-/// Refresh advertised contacts before dialing a potentially stale channel.
-/// `discovery` must limit its own time, and `dial` must authenticate both the pinned host key and the requested share ID.
+/// What is known about the channel that is dialed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Dial {
+    /// The host used or advertised it, so it is worth waiting for.
+    Known,
+    /// It is one of all possible channels, and most of them do not answer.
+    Guess,
+}
+impl Dial {
+    /// Covers the connection and the authentication after it.
+    fn time_limit(self) -> Duration {
+        match self {
+            Self::Known => Duration::from_secs(45),
+            Self::Guess => Duration::from_secs(15),
+        }
+    }
+}
+
+/// Find the channel of the registered repository and connect to it. `discovery`
+/// must limit its own time, and `dial` must authenticate both the pinned host
+/// key and the requested share ID.
 pub(crate) async fn resolve<T, F, Fut, D>(
     endpoint: &Endpoint,
     discovery: D,
     dial: F,
 ) -> Result<(T, Endpoint)>
 where
-    F: FnMut(Endpoint, bool) -> Fut,
+    F: FnMut(Endpoint, Dial) -> Fut,
     Fut: Future<Output = Result<T>>,
     D: Future<Output = Vec<Channel>>,
 {
@@ -83,7 +100,7 @@ async fn resolve_with<T, F, Fut, D>(
     mut notice: impl FnMut(String),
 ) -> Result<(T, Endpoint)>
 where
-    F: FnMut(Endpoint, bool) -> Fut,
+    F: FnMut(Endpoint, Dial) -> Fut,
     Fut: Future<Output = Result<T>>,
     D: Future<Output = Vec<Channel>>,
 {
@@ -94,6 +111,20 @@ where
     .await
 }
 
+/// The channels to dial in order, each of them once. Advertised channels replace
+/// the saved one, and then no others are dialed: they belong to other services.
+fn candidates(saved: Channel, advertised: Vec<Channel>) -> Vec<Channel> {
+    let mut channels = advertised;
+    if channels.is_empty() {
+        let all = (1..=30).map(|number| Channel::try_from(number).expect("valid channel range"));
+        channels.push(saved);
+        channels.extend(all);
+    }
+    let mut seen = [false; 31];
+    channels.retain(|channel| !std::mem::replace(&mut seen[usize::from(channel.get())], true));
+    channels
+}
+
 async fn search<T, F, Fut, D>(
     endpoint: &Endpoint,
     discovery: D,
@@ -101,105 +132,70 @@ async fn search<T, F, Fut, D>(
     progress: &Progress,
 ) -> Result<(T, Endpoint)>
 where
-    F: FnMut(Endpoint, bool) -> Fut,
+    F: FnMut(Endpoint, Dial) -> Fut,
     Fut: Future<Output = Result<T>>,
     D: Future<Output = Vec<Channel>>,
 {
     let hints = discovery.await;
     let advertised = !hints.is_empty();
-    let channels = if advertised {
-        hints
-    } else {
-        std::iter::once(endpoint.channel)
-            .chain((1..=30).map(|number| Channel::try_from(number).expect("valid channel range")))
-            .collect()
-    };
-    let mut tried = [false; 31];
-    let channels: Vec<_> = channels
-        .into_iter()
-        .filter(|channel| !std::mem::replace(&mut tried[usize::from(channel.get())], true))
-        .collect();
-    let first = Endpoint {
-        channel: channels[0],
+    let channels = candidates(endpoint.channel, hints);
+    let total = channels.len();
+    let mut candidates = channels.into_iter().map(|channel| Endpoint {
+        channel,
         ..endpoint.clone()
-    };
-    let mut unanswered = false;
-    let initial_error = loop {
-        let error = match timeout(CACHED_TIMEOUT, dial(first.clone(), false)).await {
-            Ok(Ok(session)) => return Ok((session, first)),
-            Ok(Err(error)) => error,
-            Err(error) => anyhow::Error::from(error).context("initial connection timed out"),
+    });
+    let mut attempt = async |candidate: &Endpoint, kind: Dial| {
+        let result = match timeout(kind.time_limit(), dial(candidate.clone(), kind)).await {
+            Ok(result) => result,
+            Err(error) => Err(anyhow::Error::from(error).context("connection timed out")),
         };
-        // An advertisement was just received from the host, so a timeout then
-        // concerns that channel. Otherwise ask the silent host only once more.
-        if advertised || !error.is::<HostUnreachable>() {
-            break error;
-        }
-        if unanswered {
-            return Err(error);
-        }
-        unanswered = true;
-        sleep(UNREACHABLE_RETRY_DELAY).await;
-    };
-    progress.failed.store(1, Relaxed);
-    progress.total.store(channels.len(), Relaxed);
-    let diagnostics = crate::platform::diagnostics();
-    if diagnostics {
-        eprintln!(
-            "blugit: initial RFCOMM channel {}: {initial_error:#}",
-            first.channel.get()
-        );
-    }
-    if is_final(&initial_error) {
-        return Err(initial_error);
-    }
-    // A legacy loopback test listener has no channel routing. Production never
-    // takes this branch; the routed test transport below exercises rediscovery.
-    #[cfg(feature = "test-transport")]
-    if std::env::var_os("BLUGIT_TEST_ADDR").is_some()
-        && std::env::var_os("BLUGIT_TEST_ROUTES").is_none()
-    {
-        return Err(initial_error);
-    }
-    eprintln!("blugit: locating the registered repository on the known host...");
-    let deadline = Instant::now() + SEARCH_TIMEOUT;
-    for channel in channels.into_iter().skip(1) {
-        let number = channel.get();
-        let candidate = Endpoint {
-            channel,
-            ..endpoint.clone()
-        };
-        let error = match timeout_at(
-            deadline,
-            timeout(
-                if advertised {
-                    CACHED_TIMEOUT
-                } else {
-                    CANDIDATE_TIMEOUT
-                },
-                dial(candidate.clone(), !advertised),
-            ),
-        )
-        .await
+        if let Err(error) = &result
+            && crate::platform::diagnostics()
         {
-            Ok(Ok(Ok(session))) => return Ok((session, candidate)),
-            Ok(Ok(Err(error))) => error,
-            Ok(Err(error)) => anyhow::Error::from(error).context("candidate timed out"),
-            Err(_) => bail!(
-                "timed out locating the registered repository; first connection: {initial_error:#}"
-            ),
-        };
-        if diagnostics {
-            eprintln!("blugit: RFCOMM channel {number}: {error:#}");
+            let channel = candidate.channel.get();
+            eprintln!("blugit: RFCOMM channel {channel}: {error:#}");
         }
-        if is_final(&error) {
-            return Err(error);
-        }
-        progress.failed.fetch_add(1, Relaxed);
+        result
+    };
+
+    let first = candidates.next().expect("there is always a candidate");
+    let mut result = attempt(&first, Dial::Known).await;
+    // An advertisement was just received from the host, so a timeout then concerns
+    // that channel. Otherwise the device is silent: ask it once more, and then
+    // give up, because no other channel on it can be reached either.
+    let silent = |error: &anyhow::Error| !advertised && error.is::<HostUnreachable>();
+    if result.as_ref().is_err_and(silent) {
+        sleep(UNREACHABLE_RETRY_DELAY).await;
+        result = attempt(&first, Dial::Known).await;
     }
-    bail!(
-        "registered repository could not be authenticated on the candidate RFCOMM channels; first connection: {initial_error:#}"
-    )
+    let first_error = match result {
+        Ok(session) => return Ok((session, first)),
+        Err(error) if is_final(&error) || silent(&error) => return Err(error),
+        Err(error) => error,
+    };
+
+    progress.failed.store(1, Relaxed);
+    progress.total.store(total, Relaxed);
+    eprintln!("blugit: locating the registered repository on the known host...");
+    let kind = if advertised { Dial::Known } else { Dial::Guess };
+    let others = async {
+        for candidate in candidates {
+            match attempt(&candidate, kind).await {
+                Ok(session) => return Ok((session, candidate)),
+                Err(error) if is_final(&error) => return Err(error),
+                Err(_) => progress.failed.fetch_add(1, Relaxed),
+            };
+        }
+        bail!(
+            "registered repository could not be authenticated on the candidate RFCOMM channels; first connection: {first_error:#}"
+        )
+    };
+    match timeout(SEARCH_TIMEOUT, others).await {
+        Ok(result) => result,
+        Err(_) => {
+            bail!("timed out locating the registered repository; first connection: {first_error:#}")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -208,11 +204,7 @@ mod tests {
     use crate::model::ShareId;
     use std::sync::{Arc, Mutex};
     fn endpoint() -> Endpoint {
-        Endpoint {
-            address: "AA:BB:CC:DD:EE:FF".parse().unwrap(),
-            channel: Channel::try_from(7).unwrap(),
-            share: ShareId::generate(),
-        }
+        crate::test_support::endpoint(ShareId::generate())
     }
     #[tokio::test]
     async fn cached_connection_does_not_probe_other_channels() -> Result<()> {
@@ -220,8 +212,8 @@ mod tests {
         let (value, resolved) = resolve(
             &endpoint,
             std::future::ready(Vec::new()),
-            |candidate, probing| async move {
-                assert!(!probing);
+            |candidate, dial| async move {
+                assert_eq!(dial, Dial::Known);
                 assert_eq!(candidate.channel.get(), 7);
                 Ok(42)
             },
@@ -238,7 +230,7 @@ mod tests {
         let (value, resolved) = resolve(
             &original,
             std::future::ready(Vec::new()),
-            |candidate, probing| {
+            |candidate, dial| {
                 let attempts = attempts.clone();
                 let original = original.clone();
                 async move {
@@ -246,7 +238,7 @@ mod tests {
                     assert_eq!(candidate.share, original.share);
                     let number = candidate.channel.get();
                     attempts.lock().unwrap().push(number);
-                    assert_eq!(probing, number != 7);
+                    assert_eq!(dial == Dial::Known, number == 7);
                     // Reachable but unauthenticated/wrong-share candidates must not win.
                     if number != 4 {
                         bail!("not the pinned host and repository");
@@ -296,13 +288,13 @@ mod tests {
         let (_, resolved) = resolve(
             &original,
             std::future::ready(hints),
-            |candidate, probing| async move {
+            |candidate, dial| async move {
                 assert_eq!(
                     candidate.channel.get(),
                     10,
                     "stale port must not be dialed first"
                 );
-                assert!(!probing);
+                assert_eq!(dial, Dial::Known);
                 Ok(())
             },
         )
@@ -337,7 +329,10 @@ mod tests {
                 .to_string()
                 .contains("timed out locating")
         );
-        assert_eq!(Instant::now() - start, CACHED_TIMEOUT + SEARCH_TIMEOUT);
+        assert_eq!(
+            Instant::now() - start,
+            Dial::Known.time_limit() + SEARCH_TIMEOUT
+        );
     }
     /// Dial from a script of outcomes and report the channels that were tried.
     async fn scripted(
