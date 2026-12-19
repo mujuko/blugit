@@ -10,6 +10,7 @@ use tokio::{sync::watch, task::JoinSet, time::Instant};
 
 const REOPEN_DELAY: Duration = Duration::from_secs(2);
 const MAX_REOPEN_DELAY: Duration = Duration::from_secs(30);
+const MAX_CONNECTIONS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shutdown {
@@ -90,64 +91,106 @@ impl Backoff {
     }
 }
 
-/// The next guest, or `None` after the listener has been reopened.
-async fn next_connection<L: Acceptor>(
-    listener: &mut L,
-    retry: Option<Instant>,
-) -> Result<Option<Connection>> {
-    let Some(retry) = retry else {
-        return listener.accept().await.map(Some);
-    };
-    tokio::time::sleep_until(retry).await;
-    listener.reopen().await?;
-    Ok(None)
+/// Accepts guests, and listens again whenever Bluetooth has been unavailable.
+/// Established sessions are independent of the listener and keep running.
+struct Reception<L> {
+    listener: L,
+    backoff: Backoff,
+    /// The failure that has already been shown to the user.
+    reported: Option<String>,
 }
-
-pub async fn run<L: Acceptor>(
-    mut listener: L,
-    host: Arc<Host>,
-    mut shutdown: watch::Receiver<Shutdown>,
-) -> Result<()> {
-    let mut tasks = JoinSet::new();
-    let mut backoff = Backoff::new();
-    let mut reported = String::new();
-    loop {
-        if *shutdown.borrow() != Shutdown::Running {
-            break;
+impl<L: Acceptor> Reception<L> {
+    fn new(listener: L) -> Self {
+        Self {
+            listener,
+            backoff: Backoff::new(),
+            reported: None,
         }
-        tokio::select! {
-            biased;
-            changed=shutdown.changed()=>{if changed.is_err(){tasks.abort_all();break;}},
-            result=tasks.join_next(),if !tasks.is_empty()=>report(result),
-            connection=next_connection(&mut listener, backoff.retry)=>match connection {
-                Ok(Some(stream)) if tasks.len()<16=>{let host=host.clone();let shutdown=shutdown.clone();tasks.spawn(async move{host.handle(stream,shutdown).await});},
-                Ok(Some(_))=>eprintln!("Connection limit reached; try again later"),
-                Ok(None)=>{backoff.reopened();reported.clear();},
-                // Established sessions are independent of the listener and keep running.
-                Err(error)=>{
-                    let reason=format!("{error:#}");
-                    if reason!=reported {
-                        eprintln!("Cannot accept connections: {reason}\n  Sharing resumes when Bluetooth is available again. Press Ctrl+C to stop.");
-                        reported=reason;
-                    }
-                    backoff.failed();
-                },
+    }
+    /// Can be dropped while it waits; the next call continues from there.
+    async fn next_guest(&mut self) -> Connection {
+        loop {
+            if let Some(retry) = self.backoff.retry {
+                tokio::time::sleep_until(retry).await;
+                if let Err(error) = self.listener.reopen().await {
+                    self.failed(&error);
+                    continue;
+                }
+                self.backoff.reopened();
+                self.reported = None;
+            }
+            match self.listener.accept().await {
+                Ok(stream) => return stream,
+                Err(error) => self.failed(&error),
             }
         }
     }
+    fn failed(&mut self, error: &anyhow::Error) {
+        let reason = format!("{error:#}");
+        if self.reported.as_ref() != Some(&reason) {
+            eprintln!(
+                "Cannot accept connections: {reason}\
+                 \n  Sharing resumes when Bluetooth is available again. Press Ctrl+C to stop."
+            );
+            self.reported = Some(reason);
+        }
+        self.backoff.failed();
+    }
+}
+
+type Sessions = JoinSet<Result<()>>;
+
+fn admit(
+    stream: Connection,
+    sessions: &mut Sessions,
+    host: &Arc<Host>,
+    shutdown: &watch::Receiver<Shutdown>,
+) {
+    if sessions.len() >= MAX_CONNECTIONS {
+        eprintln!("Connection limit reached; try again later");
+        return;
+    }
+    let (host, shutdown) = (host.clone(), shutdown.clone());
+    sessions.spawn(async move { host.handle(stream, shutdown).await });
+}
+
+pub async fn run<L: Acceptor>(
+    listener: L,
+    host: Arc<Host>,
+    mut shutdown: watch::Receiver<Shutdown>,
+) -> Result<()> {
+    let mut reception = Reception::new(listener);
+    let mut sessions = Sessions::new();
+    while *shutdown.borrow() == Shutdown::Running {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() {
+                    sessions.abort_all();
+                    break;
+                }
+            }
+            result = sessions.join_next(), if !sessions.is_empty() => report(result),
+            stream = reception.next_guest() => admit(stream, &mut sessions, &host, &shutdown),
+        }
+    }
     // Dropping the listener refuses new sessions while established Git drains.
-    drop(listener);
+    drop(reception);
     eprintln!(
         "Sharing stopped; waiting for {} connection(s). Press Ctrl+C again to abort.",
-        tasks.len()
+        sessions.len()
     );
-    while !tasks.is_empty() {
+    while !sessions.is_empty() {
         if *shutdown.borrow() == Shutdown::Abort {
-            tasks.abort_all();
+            sessions.abort_all();
         }
         tokio::select! {
-            result=tasks.join_next()=>report(result),
-            changed=shutdown.changed()=>{if changed.is_err(){tasks.abort_all();}},
+            result = sessions.join_next() => report(result),
+            changed = shutdown.changed() => {
+                if changed.is_err() {
+                    sessions.abort_all();
+                }
+            }
         }
     }
     Ok(())
@@ -276,16 +319,49 @@ mod tests {
         backoff.failed();
         assert_eq!(backoff.retry.unwrap() - Instant::now(), REOPEN_DELAY);
     }
+    /// A host that nobody registers with.
+    fn quiet_host(directory: &std::path::Path) -> Result<Arc<Host>> {
+        let repo = directory.join("repo");
+        std::fs::create_dir(&repo)?;
+        let device = Device::open(directory.join("state"), None)?;
+        let share = ShareStore::register(device.root().into(), &repo)?;
+        Ok(Arc::new(Host::new(device, share, Arc::new(|_| {}))))
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_beyond_the_connection_limit_is_turned_away() -> Result<()> {
+        use tokio::io::AsyncReadExt;
+        let d = tempfile::tempdir()?;
+        let (guests, accepted) = mpsc::channel(1);
+        let (reopened, _) = mpsc::unbounded_channel();
+        let (stop, shutdown) = watch::channel(Shutdown::Running);
+        let listener = Flaky {
+            guests: accepted,
+            reopened,
+            attempts: 0,
+        };
+        let running = tokio::spawn(run(listener, quiet_host(d.path())?, shutdown));
+        let mut streams = Vec::new();
+        for _ in 0..=MAX_CONNECTIONS {
+            let (guest, stream) = tokio::io::duplex(64);
+            assert!(guests.send(Ok(Box::new(stream))).await.is_ok());
+            streams.push(guest);
+        }
+        let mut excess = streams.pop().context("no streams")?;
+        assert_eq!(excess.read(&mut [0]).await?, 0);
+        for admitted in &mut streams {
+            let mut byte = [0];
+            let closed = tokio::time::timeout(Duration::from_millis(10), admitted.read(&mut byte));
+            assert!(closed.await.is_err());
+        }
+        stop.send(Shutdown::Drain)?;
+        running.await??;
+        Ok(())
+    }
     #[tokio::test]
     async fn idle_host_stops_without_waiting_for_an_accept() -> Result<()> {
         let d = tempfile::tempdir()?;
-        let repo = d.path().join("repo");
-        std::fs::create_dir(&repo)?;
-        let device = Device::open(d.path().join("state"), None)?;
-        let share = ShareStore::register(device.root().into(), &repo)?;
-        let host = Arc::new(Host::new(device, share, Arc::new(|_| {})));
         let (tx, rx) = watch::channel(Shutdown::Running);
-        let running = tokio::spawn(run(Empty, host, rx));
+        let running = tokio::spawn(run(Empty, quiet_host(d.path())?, rx));
         tx.send(Shutdown::Drain)?;
         tokio::time::timeout(std::time::Duration::from_secs(1), running).await???;
         Ok(())
