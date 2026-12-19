@@ -38,6 +38,15 @@ impl std::fmt::Display for RadioUnavailable {
         f.write_str("Bluetooth is not available on this device; turn it on and allow access to it")
     }
 }
+/// Attached when the host device itself did not answer, so that no other channel
+/// on it can be reached either.
+#[derive(Debug)]
+pub struct HostUnreachable;
+impl std::fmt::Display for HostUnreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the host did not answer; check that it is nearby with Bluetooth turned on")
+    }
+}
 #[async_trait]
 pub trait Acceptor: Send {
     /// An error means that this listener cannot accept anything until `reopen`

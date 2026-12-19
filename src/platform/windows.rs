@@ -1,5 +1,5 @@
 //! Winsock RFCOMM with automatic or explicit channel allocation.
-use super::{Connection, RadioUnavailable};
+use super::{Connection, HostUnreachable, RadioUnavailable};
 use crate::endpoint::{Address, Channel, Contact};
 use anyhow::{Context, Result, ensure};
 use socket2::{Domain, Protocol, SockAddr, SockAddrStorage, Socket, Type};
@@ -10,7 +10,11 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::{
-    Win32::{Devices::Bluetooth::*, Foundation::CloseHandle},
+    Win32::{
+        Devices::Bluetooth::*,
+        Foundation::CloseHandle,
+        Networking::WinSock::{WSAEHOSTDOWN, WSAETIMEDOUT},
+    },
     core::GUID,
 };
 // ws2bth.h defines this macro as ULONG(-1); windows-sys omits the macro.
@@ -48,6 +52,19 @@ fn asynchronous(socket: Socket) -> Result<Connection> {
         socket,
     )?))
 }
+/// Bluetooth gives these codes their own meaning: a page timeout is the only
+/// WSAETIMEDOUT, and WSAEHOSTDOWN is an RFCOMM refusal by a host that is up.
+/// https://learn.microsoft.com/windows/win32/bluetooth/bluetooth-and-connect
+fn connect_error(error: io::Error) -> anyhow::Error {
+    // A timeout of our own has no OS code and says nothing about the host.
+    match error.raw_os_error() {
+        Some(WSAETIMEDOUT) => anyhow::Error::new(error).context(HostUnreachable),
+        Some(WSAEHOSTDOWN) => anyhow::Error::new(error).context(
+            "the host refused this channel; it may have stopped sharing or have a new connection code",
+        ),
+        _ => anyhow::Error::new(error).context("Bluetooth connection failed"),
+    }
+}
 pub async fn connect(endpoint: &Contact) -> Result<Connection> {
     connect_with_timeout(endpoint, Duration::from_secs(25)).await
 }
@@ -60,7 +77,7 @@ pub async fn connect_with_timeout(endpoint: &Contact, budget: Duration) -> Resul
                 &address(endpoint.address, u32::from(endpoint.channel.get())),
                 budget,
             )
-            .context("Bluetooth connection failed; check the host address and channel")?;
+            .map_err(connect_error)?;
         Ok(socket)
     })
     .await?;
@@ -182,6 +199,16 @@ impl Listener {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_page_timeout_means_that_the_host_is_unreachable() {
+        assert!(connect_error(io::Error::from_raw_os_error(WSAETIMEDOUT)).is::<HostUnreachable>());
+        for reachable in [
+            io::Error::from_raw_os_error(WSAEHOSTDOWN),
+            io::Error::from(io::ErrorKind::TimedOut),
+        ] {
+            assert!(!connect_error(reachable).is::<HostUnreachable>());
+        }
+    }
     #[test]
     fn packed_bluetooth_sockaddr_layout() {
         assert_eq!(std::mem::size_of::<super::SOCKADDR_BTH>(), 30);

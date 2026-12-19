@@ -639,25 +639,11 @@ fn moved_channel_is_authenticated_and_cached_without_reenrollment() {
     h.host = RunningHost::start(&h.repository, &h.host_state);
     let other_repo = h.root.join("other.git");
     Harness::init_bare(&other_repo);
-    let same_host_state = h.root.join("same host wrong share");
-    fs::create_dir(&same_host_state).unwrap();
-    fs::copy(
-        h.host_state.join("identity.json"),
-        same_host_state.join("identity.json"),
-    )
-    .unwrap();
-    let wrong_share = RunningHost::start(&other_repo, &same_host_state);
-    // The same guest is authorized for both repositories. Host-key checking
-    // and device authentication alone must not select the wrong share.
-    let enrolled = h.enroll_at(&wrong_share, "other", "Y");
-    assert!(
-        enrolled.status.success(),
-        "{}",
-        String::from_utf8_lossy(&enrolled.stderr)
-    );
+    // Other blugit hosts on the same device, each with keys of its own.
+    let neighbour = RunningHost::start(&other_repo, &h.root.join("neighbour state"));
     let stranger = RunningHost::start(&other_repo, &h.root.join("stranger state"));
     h.routes = Some(
-        serde_json::json!({"7":wrong_share.address,"3":stranger.address,"12":h.host.address})
+        serde_json::json!({"7":neighbour.address,"3":stranger.address,"12":h.host.address})
             .to_string(),
     );
     h.ok(&h.root, &["clone", "blugit://demo", "resolved-work"]);
@@ -683,6 +669,52 @@ fn moved_channel_is_authenticated_and_cached_without_reenrollment() {
     assert!(String::from_utf8_lossy(&denied.stderr).contains("host key changed"));
     assert_eq!(fs::read(&alias_path).unwrap(), saved_alias);
     assert_eq!(fs::read(&trust_path).unwrap(), pinned);
+}
+
+#[test]
+fn a_refusal_by_the_registered_host_is_not_repeated_on_every_channel() {
+    let mut h = Harness::new();
+    h.join();
+    h.ok(&h.root, &["clone", "blugit://demo", "work"]);
+    let work = h.root.join("work");
+    let alias_path = h.guest_state.join("aliases/alias-demo.json");
+    let before = fs::read(&alias_path).unwrap();
+    let refused = |h: &Harness| {
+        let fetched = h.git(&work, &[OsStr::new("fetch")]);
+        let errors = String::from_utf8_lossy(&fetched.stderr);
+        assert!(!fetched.status.success());
+        assert!(errors.contains("share ID does not match"), "{errors}");
+        assert!(!errors.contains("locating the registered"), "{errors}");
+        assert_eq!(fs::read(&alias_path).unwrap(), before);
+    };
+    // The registered host, with its pinned key, now shares another repository.
+    // It is the only listener; every dial to another channel would reach it too.
+    h.host.stop();
+    let other_repo = h.root.join("other.git");
+    Harness::init_bare(&other_repo);
+    h.host = RunningHost::start(&other_repo, &h.host_state);
+    let everywhere: serde_json::Map<_, _> = (1..=30)
+        .map(|n: u8| (n.to_string(), h.host.address.clone().into()))
+        .collect();
+    h.routes = Some(serde_json::Value::from(everywhere).to_string());
+    // Being registered for the other repository as well must not matter.
+    assert!(h.enroll("other", "y").status.success());
+    refused(&h);
+
+    h.host.stop();
+    h.host = RunningHost::start(&h.repository, &h.host_state);
+    h.routes = Some(serde_json::json!({"7":h.host.address,"8":h.host.address}).to_string());
+    h.ok(&work, &["fetch"]);
+    let peers = h.host_cli(&[OsStr::new("peers"), h.repository.as_os_str()]);
+    let peers = String::from_utf8(peers.stdout).unwrap();
+    let id = peers.split_whitespace().next().unwrap();
+    let revoked = h.host_cli(&[
+        OsStr::new("revoke"),
+        h.repository.as_os_str(),
+        OsStr::new(id),
+    ]);
+    assert!(revoked.status.success());
+    refused(&h);
 }
 
 #[test]

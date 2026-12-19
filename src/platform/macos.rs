@@ -1,7 +1,7 @@
 //! A bundled child owns IOBluetooth's main run loop and permission identity.
 //! The application and Git protocol are Rust; native callbacks bridge local
 //! Unix sockets to RFCOMM without opening any IP listener.
-use super::{Connection, RadioUnavailable};
+use super::{Connection, HostUnreachable, RadioUnavailable};
 use crate::endpoint::{Address, Channel, Contact};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -327,6 +327,14 @@ impl Listener {
     }
 }
 
+/// The helper opens the link to the device before any RFCOMM channel on it.
+fn connect_error(error: anyhow::Error) -> anyhow::Error {
+    if error.to_string().contains("Baseband connection failed") {
+        return error.context(HostUnreachable);
+    }
+    error
+}
+
 pub async fn connect(endpoint: &Contact) -> Result<Connection> {
     let directory = std::sync::Arc::new(tempfile::tempdir()?);
     let path = directory.path().join("stream");
@@ -344,10 +352,10 @@ pub async fn connect(endpoint: &Contact) -> Result<Connection> {
         line(&mut output).await.context(RadioUnavailable)? == "POWER",
         "Bluetooth initialization failed"
     );
-    ensure!(
-        tokio::time::timeout(Duration::from_secs(30), line(&mut output)).await?? == "READY",
-        "Bluetooth connection failed"
-    );
+    let ready = tokio::time::timeout(Duration::from_secs(30), line(&mut output))
+        .await?
+        .map_err(connect_error)?;
+    ensure!(ready == "READY", "Bluetooth connection failed");
     let (stream, _) = socket.accept().await?;
     // The control socket also lets the native helper detect parent termination.
     Ok(Box::new(Bridge {

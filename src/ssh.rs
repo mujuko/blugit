@@ -91,6 +91,16 @@ fn public_bytes(key: &PublicKey) -> Option<[u8; 32]> {
     key.key_data().ed25519().map(|key| key.0)
 }
 
+/// The registered host proved its identity but does not accept this device for
+/// the requested repository. It answers the same on every channel.
+#[derive(Debug)]
+pub struct AccessRefused;
+impl std::fmt::Display for AccessRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SSH public key authentication refused: share ID does not match the hosted repository, or device is not registered or was revoked; run blugit join")
+    }
+}
+
 pub struct Client {
     host_key: [u8; 32],
 }
@@ -188,15 +198,29 @@ pub async fn connect(stream: Connection, device: &Device, endpoint: &Endpoint) -
     let host_key = host.ssh_key;
     let (stream, cancel) = CancelStream::wrap(stream);
     tokio::time::timeout(SETUP_TIMEOUT, async {
-        let config = russh::client::Config { inactivity_timeout: None, ..Default::default() };
-        let mut handle = russh::client::connect_stream(Arc::new(config), stream, Client { host_key }).await?;
-        let auth = handle.authenticate_publickey(
-            username(endpoint.share, device.peer()),
-            PrivateKeyWithHashAlg::new(Arc::new(device.ssh_private_key()), None),
-        ).await?;
-        ensure!(auth.success(), "SSH public key authentication refused: share ID does not match the hosted repository, or device is not registered or was revoked; run blugit join");
-        Ok(Session { handle, share: endpoint.share, _cancel: cancel })
-    }).await.context("SSH authentication timed out")?
+        let config = russh::client::Config {
+            inactivity_timeout: None,
+            ..Default::default()
+        };
+        let mut handle =
+            russh::client::connect_stream(Arc::new(config), stream, Client { host_key }).await?;
+        let auth = handle
+            .authenticate_publickey(
+                username(endpoint.share, device.peer()),
+                PrivateKeyWithHashAlg::new(Arc::new(device.ssh_private_key()), None),
+            )
+            .await?;
+        if !auth.success() {
+            return Err(anyhow::Error::msg(AccessRefused));
+        }
+        Ok(Session {
+            handle,
+            share: endpoint.share,
+            _cancel: cancel,
+        })
+    })
+    .await
+    .context("SSH authentication timed out")?
 }
 
 struct Server {

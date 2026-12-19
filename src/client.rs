@@ -86,9 +86,11 @@ pub async fn enroll(
             "name {name} is already bound to another host; choose a different name, or run blugit forget {name} to reuse it"
         );
     }
-    let stream = dial_with_retry(|| platform::connect(&contact))
-        .await
-        .context("connect Bluetooth transport")?;
+    let stream = crate::resolver::narrated(dial_with_retry(|| platform::connect(&contact)), || {
+        eprintln!("Still connecting to the host...")
+    })
+    .await
+    .context("connect Bluetooth transport")?;
     let (endpoint, host) = protocol::enroll_at(
         stream,
         device,
