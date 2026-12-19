@@ -102,6 +102,29 @@ async fn ssh_carries_git_output_stderr_and_nonzero_exit_without_wire_frames() ->
 }
 
 #[tokio::test]
+async fn guest_learns_from_the_authenticated_host_whether_it_advertises() -> Result<()> {
+    let f = Fixture::new()?;
+    let (stream, _stop, task) = f.start();
+    let session = connect(stream, &f.guest, &f.endpoint).await?;
+    assert_eq!(
+        session.host_advertises(),
+        Some(crate::platform::PUBLISHES_CHANNEL)
+    );
+    drop(session);
+    let _ = timeout(Duration::from_secs(2), task).await?;
+    for (id, expected) in [
+        ("SSH-2.0-blugit_9.9.9 channel=saved", Some(false)),
+        ("SSH-2.0-blugit_9.9.9 channel=sdp\r", Some(true)),
+        ("SSH-2.0-blugit_9.9.9 channel=other", None),
+        ("SSH-2.0-russh_0.65.1", None),
+        ("SSH-2.0-other channel=saved", None),
+    ] {
+        assert_eq!(advertises(id.as_bytes()), expected, "{id}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn changed_ssh_host_key_is_rejected_even_when_enrollment_key_matches() -> Result<()> {
     let f = Fixture::new()?;
     let guest = Device::open(f._dir.path().join("other-guest"), None)?;
@@ -169,6 +192,7 @@ async fn device_id_and_display_name_cannot_substitute_for_the_ssh_private_key() 
         stream,
         Client {
             host_key: f.host.peer().ssh_key,
+            advertises: Arc::default(),
         },
     )
     .await?;

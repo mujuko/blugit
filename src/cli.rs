@@ -7,7 +7,7 @@ use crate::{
     platform,
     protocol::{APPROVAL_TIMEOUT, EnrollmentNotice, Notify},
     server::{self, Host, Shutdown},
-    storage::{Alias, AliasStore, Device, FileLock, HostKey, ShareStore, TrustStore},
+    storage::{Alias, AliasStore, Device, FileLock, Hints, HostKey, ShareStore, TrustStore},
 };
 use anstyle::{AnsiColor, Effects, Style};
 use anyhow::{Context, Result};
@@ -201,6 +201,15 @@ struct RadioListener<F> {
     code: ConnectionCode,
     show: F,
 }
+async fn listen(
+    requested: Option<Channel>,
+    previous: Option<Channel>,
+) -> Result<platform::Listener> {
+    match requested {
+        Some(_) => platform::listen(requested).await,
+        None => platform::listen_again(previous).await,
+    }
+}
 fn connection_code(listener: &platform::Listener) -> Result<ConnectionCode> {
     Ok(ConnectionCode(Contact {
         address: listener.address,
@@ -215,7 +224,7 @@ impl<F: Fn(ConnectionCode) + Send> platform::Acceptor for RadioListener<F> {
     }
     async fn reopen(&mut self) -> Result<()> {
         self.listener = None;
-        let listener = platform::listen(self.channel).await?;
+        let listener = listen(self.channel, Some(self.code.0.channel)).await?;
         let code = connection_code(&listener)?;
         self.listener = Some(listener);
         eprintln!("Bluetooth is available again; sharing has resumed.");
@@ -281,14 +290,18 @@ pub async fn run() -> Result<u8> {
             let _lock = FileLock::acquire(&device.root().join("hosting.lock"), false)?;
             let share = ShareStore::register(device.root().into(), &repository)?;
             let (mut rx, signals) = signals();
+            let hints = Hints::new(device.root().into());
             let listener = tokio::select! {
-                result=platform::listen(channel)=>result?,
+                result=listen(channel, hints.hosting_channel())=>result?,
                 _=rx.changed()=>{signals.abort();return Ok(130);},
             };
             let code = connection_code(&listener)?;
             let show = {
                 let (repository, peer) = (repository.clone(), device.peer().clone());
-                move |code| print_host(&repository, &peer, code, channel.is_none())
+                move |code: ConnectionCode| {
+                    hints.set_hosting_channel(code.0.channel);
+                    print_host(&repository, &peer, code, channel.is_none())
+                }
             };
             show(code);
             let result = server::run(

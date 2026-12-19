@@ -16,7 +16,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context as TaskContext, Poll},
@@ -153,8 +153,33 @@ impl std::fmt::Display for AccessRefused {
     }
 }
 
+/// Tells guests whether looking for this host's channel over SDP can succeed. The
+/// identification is part of the signed key exchange, and older peers ignore it.
+const HOST_ID: &str = if crate::platform::PUBLISHES_CHANNEL {
+    concat!("SSH-2.0-blugit_", env!("CARGO_PKG_VERSION"), " channel=sdp")
+} else {
+    concat!(
+        "SSH-2.0-blugit_",
+        env!("CARGO_PKG_VERSION"),
+        " channel=saved"
+    )
+};
+fn advertises(host_id: &[u8]) -> Option<bool> {
+    let id = std::str::from_utf8(host_id).ok()?;
+    let (software, comment) = id.trim_end().split_once(' ')?;
+    if !software.starts_with("SSH-2.0-blugit_") {
+        return None;
+    }
+    match comment {
+        "channel=sdp" => Some(true),
+        "channel=saved" => Some(false),
+        _ => None,
+    }
+}
+
 pub struct Client {
     host_key: [u8; 32],
+    advertises: Arc<OnceLock<bool>>,
 }
 impl russh::client::Handler for Client {
     type Error = anyhow::Error;
@@ -165,17 +190,33 @@ impl russh::client::Handler for Client {
         );
         Ok(true)
     }
+    async fn kex_done(
+        &mut self,
+        _: Option<&[u8]>,
+        _: &russh::Names,
+        session: &mut russh::client::Session,
+    ) -> Result<()> {
+        if let Some(value) = advertises(session.remote_sshid()) {
+            let _ = self.advertises.set(value);
+        }
+        Ok(())
+    }
 }
 
 pub struct Session {
     handle: russh::client::Handle<Client>,
     share: crate::model::ShareId,
+    advertises: Arc<OnceLock<bool>>,
     _cancel: DropGuard,
 }
 pub(crate) fn username(share: crate::model::ShareId, peer: &Peer) -> String {
     format!("{share}.{}", peer.id())
 }
 impl Session {
+    /// Whether the host publishes its channel over SDP; unknown for older hosts.
+    pub fn host_advertises(&self) -> Option<bool> {
+        self.advertises.get().copied()
+    }
     /// The virtual path is the registered share ID, never a filesystem path.
     pub async fn exec(&self, service: &str) -> Result<Channel<russh::client::Msg>> {
         ensure!(
@@ -264,8 +305,12 @@ pub async fn connect(stream: Connection, device: &Device, endpoint: &Endpoint) -
             keepalive_max: KEEPALIVE_MAX,
             ..Default::default()
         };
-        let mut handle =
-            russh::client::connect_stream(Arc::new(config), stream, Client { host_key }).await?;
+        let advertises = Arc::new(OnceLock::new());
+        let client = Client {
+            host_key,
+            advertises: advertises.clone(),
+        };
+        let mut handle = russh::client::connect_stream(Arc::new(config), stream, client).await?;
         let auth = handle
             .authenticate_publickey(
                 username(endpoint.share, device.peer()),
@@ -278,6 +323,7 @@ pub async fn connect(stream: Connection, device: &Device, endpoint: &Endpoint) -
         Ok(Session {
             handle,
             share: endpoint.share,
+            advertises,
             _cancel: cancel,
         })
     })
@@ -491,6 +537,7 @@ pub async fn serve(
 ) -> Result<()> {
     let (stream, _cancel) = CancelStream::wrap(stream);
     let config = russh::server::Config {
+        server_id: russh::SshId::Standard(HOST_ID.into()),
         keys: vec![device.ssh_private_key()],
         methods: (&[russh::MethodKind::PublicKey][..]).into(),
         auth_rejection_time: Duration::from_millis(250),

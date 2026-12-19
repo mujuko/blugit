@@ -3,7 +3,7 @@ use crate::{
     endpoint::{Contact, Endpoint},
     model::Peer,
     platform, protocol,
-    storage::{Alias, AliasStore, Device, TrustStore},
+    storage::{Alias, AliasStore, Device, Hints, TrustStore},
 };
 use anyhow::{Context, Result};
 use std::{future::Future, time::Duration};
@@ -56,10 +56,16 @@ async fn connect_resolved(
     TrustStore::new(device.root().into())
         .host(endpoint)?
         .context("repository not registered; run blugit join first")?;
-    crate::resolver::resolve(
-        endpoint,
-        platform::discovery_channels(endpoint.address),
-        |candidate, probing| async move {
+    let hints = Hints::new(device.root().into());
+    let discovery = async {
+        // The host itself said that it never advertises: do not wait for nothing.
+        if hints.advertises(endpoint.address) == Some(false) {
+            return Vec::new();
+        }
+        platform::discovery_channels(endpoint.address).await
+    };
+    let (session, resolved) =
+        crate::resolver::resolve(endpoint, discovery, |candidate, probing| async move {
             let stream = if probing {
                 platform::probe(&candidate.contact()).await
             } else {
@@ -69,9 +75,12 @@ async fn connect_resolved(
             crate::ssh::connect(stream, device, &candidate)
                 .await
                 .context("authenticate repository connection")
-        },
-    )
-    .await
+        })
+        .await?;
+    if let Some(advertises) = session.host_advertises() {
+        hints.set_advertises(endpoint.address, advertises);
+    }
+    Ok((session, resolved))
 }
 pub async fn enroll(
     device: &Device,

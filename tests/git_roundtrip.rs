@@ -125,6 +125,8 @@ struct Harness {
     helper_path: std::ffi::OsString,
     host: RunningHost,
     routes: Option<String>,
+    /// Channels that an SDP query would return, as a JSON list.
+    adverts: &'static str,
 }
 impl Harness {
     fn new() -> Self {
@@ -151,6 +153,7 @@ impl Harness {
             helper_path,
             host,
             routes: None,
+            adverts: "[]",
         }
     }
     fn init_bare(path: &Path) {
@@ -211,6 +214,7 @@ impl Harness {
             .env("PATH", &self.helper_path)
             .env("BLUGIT_HOME", &self.guest_state)
             .env("BLUGIT_TEST_ADDR", &self.host.address)
+            .env("BLUGIT_TEST_ADVERTS", self.adverts)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env(
                 "GIT_CONFIG_GLOBAL",
@@ -715,6 +719,39 @@ fn a_refusal_by_the_registered_host_is_not_repeated_on_every_channel() {
     ]);
     assert!(revoked.status.success());
     refused(&h);
+}
+
+#[test]
+fn hosts_that_never_advertise_are_dialed_without_asking_for_their_channel() {
+    let mut h = Harness::new();
+    h.join();
+    h.routes = Some(serde_json::json!({"7":h.host.address,"8":h.host.address}).to_string());
+    // Nothing is known about this host yet, so an advertisement is used if found.
+    h.adverts = "[8]";
+    h.ok(&h.root, &["clone", "blugit://demo", "work"]);
+    let channel = |h: &Harness| -> serde_json::Value {
+        let alias = fs::read(h.guest_state.join("aliases/alias-demo.json")).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&alias).unwrap()["endpoint"]["channel"].clone()
+    };
+    assert_eq!(channel(&h), 8);
+    // Only macOS hosts advertise. Other hosts are not asked again, which this
+    // misleading answer would reveal.
+    h.adverts = "[12]";
+    let work = h.root.join("work");
+    let fetched = h.git(&work, &[OsStr::new("fetch")]);
+    assert_eq!(fetched.status.success(), !cfg!(target_os = "macos"));
+    assert_eq!(channel(&h), 8);
+    // A damaged hint falls back to asking.
+    let hint = fs::read_dir(h.guest_state.join("hints"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(hint, b"{").unwrap();
+    h.adverts = "[7]";
+    h.ok(&work, &["fetch"]);
+    assert_eq!(channel(&h), 7);
 }
 
 #[test]

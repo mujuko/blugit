@@ -29,6 +29,9 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux as native;
 pub use native::Listener;
+/// macOS hosts publish their channel over SDP. The others do not, so asking them
+/// for it before every connection only costs time.
+pub const PUBLISHES_CHANNEL: bool = cfg!(target_os = "macos");
 /// Attached when this device's own radio cannot be used, so that dialing again,
 /// or dialing another channel, cannot help.
 #[derive(Debug)]
@@ -66,6 +69,26 @@ fn abandoned_by_guest(error: &std::io::Error) -> bool {
 pub async fn listen(channel: Option<Channel>) -> Result<Listener> {
     native::listen(channel).await
 }
+/// Keep the previous channel while it is free, so that the connection code and the
+/// guests' saved channels stay valid. macOS goes on advertising a channel after its
+/// listener has gone and cannot serve it again, so it always needs a new one.
+pub async fn listen_again(previous: Option<Channel>) -> Result<Listener> {
+    let previous = previous.filter(|_| !PUBLISHES_CHANNEL);
+    prefer(previous, native::listen).await
+}
+async fn prefer<T, F, Fut>(previous: Option<Channel>, mut listen: F) -> Result<T>
+where
+    F: FnMut(Option<Channel>) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    if previous.is_some()
+        && let Ok(listener) = listen(previous).await
+    {
+        return Ok(listener);
+    }
+    // Also reports the real problem when no channel at all can be opened.
+    listen(None).await
+}
 /// Validate the channel actually reserved by the OS before publishing its code.
 fn allocated_channel(requested: Option<Channel>, selected: u32) -> Result<Channel> {
     let selected = Channel::try_from(
@@ -85,7 +108,12 @@ pub(crate) async fn discovery_channels(address: Address) -> Vec<Channel> {
     if std::env::var_os("BLUGIT_TEST_ADDR").is_some()
         || std::env::var_os("BLUGIT_TEST_ROUTES").is_some()
     {
-        return Vec::new();
+        let adverts = std::env::var("BLUGIT_TEST_ADVERTS").unwrap_or_else(|_| "[]".into());
+        let adverts: Vec<u8> = serde_json::from_str(&adverts).expect("test adverts");
+        return adverts
+            .into_iter()
+            .map(|channel| channel.try_into().expect("test channel"))
+            .collect();
     }
     #[cfg(windows)]
     {
@@ -173,6 +201,35 @@ pub(crate) async fn probe(endpoint: &Contact) -> Result<Connection> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn previous_channel_is_preferred_but_never_required() -> Result<()> {
+        let eight = Some(Channel::try_from(8)?);
+        for (previous, in_use, expected) in [
+            (None, false, vec![None]),
+            (eight, false, vec![eight]),
+            (eight, true, vec![eight, None]),
+        ] {
+            let mut requests = Vec::new();
+            let opened = prefer(previous, |channel| {
+                requests.push(channel);
+                std::future::ready(if channel.is_some() && in_use {
+                    Err(anyhow::anyhow!("channel in use"))
+                } else {
+                    Ok(channel)
+                })
+            })
+            .await?;
+            assert_eq!(opened, *expected.last().unwrap());
+            assert_eq!(requests, expected);
+        }
+        let error = prefer(eight, |channel| {
+            std::future::ready(Err::<(), _>(anyhow::anyhow!("{channel:?}")))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "None");
+        Ok(())
+    }
     #[test]
     fn automatic_allocation_accepts_any_valid_channel_but_explicit_selection_must_match()
     -> Result<()> {
