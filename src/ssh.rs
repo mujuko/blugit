@@ -341,6 +341,13 @@ pub async fn connect(stream: Connection, device: &Device, endpoint: &Endpoint) -
     .context("SSH authentication timed out")?
 }
 
+/// The answer to a guest that asks to start Git.
+enum ExecDecision {
+    Start(GitService, Peer),
+    /// With the reason to show to the guest.
+    Refuse(&'static str),
+}
+
 struct Server {
     share: ShareStore,
     shutdown: watch::Receiver<Shutdown>,
@@ -377,6 +384,33 @@ impl Server {
             .share
             .member(&id)?
             .filter(|peer| Some(peer.ssh_key) == public_bytes(key)))
+    }
+    fn decide_exec(&self, id: ChannelId, command: &[u8]) -> Result<ExecDecision> {
+        use ExecDecision::{Refuse, Start};
+        let Some(service) = GitService::from_exec_command(command, self.share.id()) else {
+            return Ok(Refuse(
+                "share ID does not match the hosted repository, or unsupported Git command",
+            ));
+        };
+        // Access may have been revoked since this connection authenticated.
+        let member = match &self.peer {
+            Some(peer) => self
+                .share
+                .member(&peer.key)?
+                .filter(|current| current.ssh_key == peer.ssh_key),
+            None => None,
+        };
+        let Some(peer) = member else {
+            return Ok(Refuse("device access was revoked"));
+        };
+        // The channel is handed over to Git when a command starts.
+        let unused = self.channel.as_ref().is_some_and(|c| c.id() == id);
+        if !unused || *self.shutdown.borrow() != Shutdown::Running {
+            return Ok(Refuse(
+                "host is stopping, or a Git command was already started",
+            ));
+        }
+        Ok(Start(service, peer))
     }
 }
 impl russh::server::Handler for Server {
@@ -480,34 +514,14 @@ impl russh::server::Handler for Server {
         command: &[u8],
         session: &mut russh::server::Session,
     ) -> Result<()> {
-        let service = GitService::from_exec_command(command, self.share.id());
-        let authorized = match &self.peer {
-            Some(peer) => self
-                .share
-                .member(&peer.key)?
-                .is_some_and(|current| current.ssh_key == peer.ssh_key),
-            None => false,
+        let (service, peer) = match self.decide_exec(id, command)? {
+            ExecDecision::Start(service, peer) => (service, peer),
+            ExecDecision::Refuse(reason) => {
+                session.extended_data(id, 1, reason.as_bytes().to_vec())?;
+                session.channel_failure(id)?;
+                return Ok(());
+            }
         };
-        if service.is_none()
-            || !authorized
-            || *self.shutdown.borrow() != Shutdown::Running
-            || self
-                .channel
-                .as_ref()
-                .is_none_or(|channel| channel.id() != id)
-        {
-            let reason = if service.is_none() {
-                "share ID does not match the hosted repository, or unsupported Git command"
-            } else if !authorized {
-                "device access was revoked"
-            } else {
-                "host is stopping, or a Git command was already started"
-            };
-            session.extended_data(id, 1, reason.as_bytes().to_vec())?;
-            session.channel_failure(id)?;
-            return Ok(());
-        }
-        let service = service.unwrap();
         let child = match git::spawn(service, self.share.repository(), self.protocol_v2) {
             Ok(child) => child,
             Err(error) => {
@@ -521,7 +535,6 @@ impl russh::server::Handler for Server {
         session.channel_success(id)?;
         let channel = self.channel.take().context("missing Git channel")?;
         let done = self.done.take().context("duplicate Git exec")?;
-        let peer = self.peer.as_ref().unwrap();
         let label = format!(
             "{:?} [{}]: {}",
             peer.name,

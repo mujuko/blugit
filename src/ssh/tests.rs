@@ -184,7 +184,12 @@ async fn revoked_devices_cannot_authenticate_or_start_a_new_exec() -> Result<()>
     let (stream, _stop, task) = f.start();
     let session = connect(stream, &f.guest, &f.endpoint).await?;
     f.share.revoke(&f.guest.peer().id())?;
-    assert!(session.exec(GitService::ReceivePack, false).await.is_err());
+    let refused = session.exec(GitService::ReceivePack, false).await;
+    let error = refused.err().context("revoked device started Git")?;
+    assert!(
+        error.to_string().contains("device access was revoked"),
+        "{error:#}"
+    );
     drop(session);
     let _ = timeout(Duration::from_secs(2), task).await?;
     let (stream, _stop, task) = f.start();
@@ -223,6 +228,19 @@ async fn device_id_and_display_name_cannot_substitute_for_the_ssh_private_key() 
     Ok(())
 }
 
+/// The reason that the host gives before it fails a request.
+async fn refusal(channel: &mut Channel<russh::client::Msg>) -> Result<String> {
+    let mut reason = Vec::new();
+    loop {
+        match channel.wait().await {
+            Some(ChannelMsg::ExtendedData { data, ext: 1 }) => reason.extend_from_slice(&data),
+            Some(ChannelMsg::Failure) => return Ok(String::from_utf8(reason)?),
+            Some(ChannelMsg::Data { .. }) => {} // From a Git that is already running.
+            other => bail!("request was not refused: {other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn wrong_share_shell_forwarding_and_extra_channels_are_refused() -> Result<()> {
     let f = Fixture::new()?;
@@ -257,11 +275,11 @@ async fn wrong_share_shell_forwarding_and_extra_channels_are_refused() -> Result
         format!("git-upload-pack '{}'; echo injected", f.share.id()),
     ] {
         channel.exec(true, command).await?;
-        assert!(matches!(
-            channel.wait().await,
-            Some(ChannelMsg::ExtendedData { ext: 1, .. })
-        ));
-        assert!(matches!(channel.wait().await, Some(ChannelMsg::Failure)));
+        assert!(
+            refusal(&mut channel)
+                .await?
+                .contains("share ID does not match")
+        );
     }
     channel
         .exec(true, format!("git-upload-pack '{}'", f.share.id()))
@@ -271,14 +289,7 @@ async fn wrong_share_shell_forwarding_and_extra_channels_are_refused() -> Result
     channel
         .exec(true, format!("git-receive-pack '{}'", f.share.id()))
         .await?;
-    let mut refused = false;
-    while let Some(message) = channel.wait().await {
-        if matches!(message, ChannelMsg::Failure) {
-            refused = true;
-            break;
-        }
-    }
-    assert!(refused);
+    assert!(refusal(&mut channel).await?.contains("already started"));
     complete(channel, session).await?;
     timeout(Duration::from_secs(2), task).await???;
     Ok(())
