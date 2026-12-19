@@ -2,7 +2,7 @@
 use crate::{
     endpoint::Endpoint,
     git::{self, GitService},
-    model::Peer,
+    model::{DeviceId, Peer, ShareId, SshKey},
     platform::Connection,
     server::Shutdown,
     storage::{Device, ShareStore, TrustStore, Turn},
@@ -139,8 +139,8 @@ fn explain_silence(error: anyhow::Error, peer: &str) -> anyhow::Error {
     ))
 }
 
-fn public_bytes(key: &PublicKey) -> Option<[u8; 32]> {
-    key.key_data().ed25519().map(|key| key.0)
+fn ssh_key(key: &PublicKey) -> Option<SshKey> {
+    key.key_data().ed25519().map(|key| key.0.into())
 }
 
 /// The registered host proved its identity but does not accept this device for
@@ -178,14 +178,14 @@ fn advertises(host_id: &[u8]) -> Option<bool> {
 }
 
 pub struct Client {
-    host_key: [u8; 32],
+    host_key: SshKey,
     advertises: Arc<OnceLock<bool>>,
 }
 impl russh::client::Handler for Client {
     type Error = anyhow::Error;
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool> {
         ensure!(
-            key.certificate().is_none() && public_bytes(&key.public_key()) == Some(self.host_key),
+            key.certificate().is_none() && ssh_key(&key.public_key()) == Some(self.host_key),
             "host key changed; ask the host in person. Only if it was reset, run blugit forget with this name and join again"
         );
         Ok(true)
@@ -205,13 +205,13 @@ impl russh::client::Handler for Client {
 
 pub struct Session {
     handle: russh::client::Handle<Client>,
-    share: crate::model::ShareId,
+    share: ShareId,
     advertises: Arc<OnceLock<bool>>,
     _cancel: DropGuard,
     _turn: Option<Turn>,
 }
-pub(crate) fn username(share: crate::model::ShareId, peer: &Peer) -> String {
-    format!("{share}.{}", peer.id())
+pub(crate) fn username(share: ShareId, peer: &Peer) -> String {
+    format!("{share}.{}", peer.id)
 }
 impl Session {
     /// Keep other local operations away from this host until the session ends.
@@ -369,21 +369,15 @@ impl Drop for Server {
 impl Server {
     fn member(&self, user: &str, key: &PublicKey) -> Result<Option<Peer>> {
         let prefix = format!("{}.", self.share.id());
-        let Some(user) = user.strip_prefix(&prefix) else {
+        let id = user.strip_prefix(&prefix).map(str::parse::<DeviceId>);
+        let Some(Ok(id)) = id else {
             return Ok(None);
         };
-        if *self.shutdown.borrow() != Shutdown::Running
-            || user.len() != 64
-            || !user.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if *self.shutdown.borrow() != Shutdown::Running {
             return Ok(None);
         }
-        let mut id = [0; 32];
-        hex::decode_to_slice(user, &mut id)?;
-        Ok(self
-            .share
-            .member(&id)?
-            .filter(|peer| Some(peer.ssh_key) == public_bytes(key)))
+        let member = self.share.member(id)?;
+        Ok(member.filter(|peer| Some(peer.ssh_key) == ssh_key(key)))
     }
     fn decide_exec(&self, id: ChannelId, command: &[u8]) -> Result<ExecDecision> {
         use ExecDecision::{Refuse, Start};
@@ -396,7 +390,7 @@ impl Server {
         let member = match &self.peer {
             Some(peer) => self
                 .share
-                .member(&peer.key)?
+                .member(peer.id)?
                 .filter(|current| current.ssh_key == peer.ssh_key),
             None => None,
         };

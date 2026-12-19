@@ -370,7 +370,7 @@ async fn execute(command: Command, root: PathBuf) -> Result<()> {
             println!(
                 "Device: {}\nID: {}\nState: {}",
                 d.peer().name,
-                d.peer().id(),
+                d.peer().id,
                 d.root().display()
             );
         }
@@ -444,7 +444,7 @@ async fn execute(command: Command, root: PathBuf) -> Result<()> {
                 println!("No registered devices.");
             }
             for peer in members.peers {
-                println!("{}\t{}", peer.id(), peer.name);
+                println!("{}\t{}", peer.id, peer.name);
             }
             for record in members.damaged {
                 anstream::eprintln!(
@@ -464,7 +464,7 @@ async fn execute(command: Command, root: PathBuf) -> Result<()> {
             println!(
                 "Revoked {} [{}]. New connections will be refused.",
                 device.name.as_deref().unwrap_or("unreadable record"),
-                &device.id[..12]
+                device.id.short()
             );
         }
         _ => unreachable!("hosting is handled separately"),
@@ -481,11 +481,7 @@ mod tests {
         let make_request = || {
             let (decision, answer) = tokio::sync::oneshot::channel();
             let notice = EnrollmentNotice {
-                peer: Peer {
-                    name: "Guest".into(),
-                    key: [1; 32],
-                    ssh_key: [2; 32],
-                },
+                peer: crate::test_support::peer("Guest", 1),
                 decision,
             };
             (notice, answer)

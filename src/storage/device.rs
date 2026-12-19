@@ -1,5 +1,5 @@
 use super::atomic;
-use crate::model::Peer;
+use crate::model::{DeviceId, Peer, SshKey};
 use anyhow::{Context, Result, ensure};
 use rand::{Rng, rand_core::UnwrapErr, rngs::SysRng};
 use serde::{Deserialize, Serialize};
@@ -46,8 +46,6 @@ impl Device {
             None => {
                 let mut secret = [0; 32];
                 UnwrapErr(SysRng).fill_bytes(&mut secret);
-                let key = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret))
-                    .to_bytes();
                 let mut ssh_secret = [0; 32];
                 UnwrapErr(SysRng).fill_bytes(&mut ssh_secret);
                 Record {
@@ -58,7 +56,7 @@ impl Device {
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|_| "PC".into())
                         }),
-                        key,
+                        id: device_id(&secret),
                         ssh_key: ssh_public(&ssh_secret),
                     },
                     secret,
@@ -69,9 +67,7 @@ impl Device {
         ensure!(record.schema == 2, "unsupported identity schema");
         ensure!(record.secret != [0; 32], "invalid private key");
         ensure!(
-            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(record.secret))
-                .to_bytes()
-                == record.peer.key,
+            record.peer.id == device_id(&record.secret),
             "identity public/private keys do not match; restore the identity instead of regenerating it"
         );
         ensure!(record.ssh_secret != [0; 32], "invalid SSH private key");
@@ -110,10 +106,16 @@ impl Device {
     }
 }
 
-fn ssh_public(seed: &[u8; 32]) -> [u8; 32] {
+fn device_id(secret: &[u8; 32]) -> DeviceId {
+    x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*secret))
+        .to_bytes()
+        .into()
+}
+fn ssh_public(seed: &[u8; 32]) -> SshKey {
     russh::keys::ssh_key::private::Ed25519Keypair::from_seed(seed)
         .public
         .0
+        .into()
 }
 
 #[cfg(test)]
@@ -127,10 +129,8 @@ mod tests {
             hex::decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?
                 .try_into()
                 .unwrap();
-        let key: [u8; 32] =
-            hex::decode("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")?
-                .try_into()
-                .unwrap();
+        let id: DeviceId =
+            "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a".parse()?;
         let ssh_secret = [23; 32];
         let ssh_key = ssh_public(&ssh_secret);
         atomic::write(
@@ -139,7 +139,7 @@ mod tests {
                 schema: 2,
                 peer: Peer {
                     name: "legacy-device".into(),
-                    key,
+                    id,
                     ssh_key,
                 },
                 secret,
@@ -148,7 +148,7 @@ mod tests {
         )?;
         let before = std::fs::read(dir.path().join("identity.json"))?;
         let device = Device::open(dir.path().into(), None)?;
-        assert_eq!(device.peer().key, key);
+        assert_eq!(device.peer().id, id);
         assert_eq!(device.peer().ssh_key, ssh_key);
         assert_eq!(device.secret(), &secret);
         assert_eq!(std::fs::read(dir.path().join("identity.json"))?, before);
@@ -158,20 +158,18 @@ mod tests {
     fn identity_survives_rename_and_restart() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let d = Device::open(dir.path().into(), Some("A".into()))?;
-        let key = d.peer().key;
+        let id = d.peer().id;
         let ssh_key = d.peer().ssh_key;
         assert_eq!(
-            Device::open(dir.path().into(), Some("B".into()))?
-                .peer()
-                .key,
-            key
+            Device::open(dir.path().into(), Some("B".into()))?.peer().id,
+            id
         );
         assert_eq!(Device::open(dir.path().into(), None)?.peer().name, "B");
         assert_eq!(
             Device::open(dir.path().into(), None)?.peer().ssh_key,
             ssh_key
         );
-        assert_ne!(key, ssh_key);
+        assert_ne!(SshKey::from(*id.as_bytes()), ssh_key);
         Ok(())
     }
     #[test]
@@ -199,11 +197,11 @@ mod tests {
         let threads: Vec<_> = (0..8)
             .map(|_| {
                 let path = dir.path().to_owned();
-                std::thread::spawn(move || Device::open(path, None).unwrap().peer().key)
+                std::thread::spawn(move || Device::open(path, None).unwrap().peer().id)
             })
             .collect();
-        let keys: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
-        assert!(keys.iter().all(|key| *key == keys[0]));
+        let ids: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(ids.iter().all(|id| *id == ids[0]));
         Ok(())
     }
 }

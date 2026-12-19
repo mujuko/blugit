@@ -32,7 +32,7 @@ pub(super) async fn exchange(
         }
     }
     ensure!(
-        noise.get_remote_static() == Some(&peer.key[..]),
+        noise.get_remote_static() == Some(&peer.id.as_bytes()[..]),
         "authenticated device key mismatch"
     );
     Ok(Box::new(SecureStream::new(

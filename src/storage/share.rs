@@ -1,5 +1,5 @@
 use super::atomic::{self, FileLock};
-use crate::model::{Peer, ShareId};
+use crate::model::{DeviceId, Peer, ShareId};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -32,6 +32,7 @@ struct Member {
 /// hide the other devices nor prevent their access from being revoked.
 #[derive(Debug)]
 pub struct DamagedMember {
+    /// Taken from the file name, so it need not be a valid device ID.
     pub id: String,
     pub error: anyhow::Error,
 }
@@ -46,7 +47,7 @@ impl Members {
     }
 }
 pub struct Revoked {
-    pub id: String,
+    pub id: DeviceId,
     /// Unknown when the record was damaged.
     pub name: Option<String>,
 }
@@ -137,14 +138,15 @@ impl ShareStore {
     fn devices(&self) -> PathBuf {
         self.directory().join("devices")
     }
-    pub fn member(&self, key: &[u8; 32]) -> Result<Option<Peer>> {
-        let Some(member) =
-            atomic::read::<Member>(&self.devices().join(format!("{}.json", hex::encode(key))))?
-        else {
+    fn device_file(&self, id: DeviceId) -> PathBuf {
+        self.devices().join(format!("{id}.json"))
+    }
+    pub fn member(&self, id: DeviceId) -> Result<Option<Peer>> {
+        let Some(member) = atomic::read::<Member>(&self.device_file(id))? else {
             return Ok(None);
         };
         ensure!(
-            member.schema == 1 && member.peer.key == *key,
+            member.schema == 1 && member.peer.id == id,
             "invalid member record"
         );
         member.peer.validate()?;
@@ -154,7 +156,7 @@ impl ShareStore {
         peer.validate()?;
         let _lock = FileLock::acquire(&self.directory().join("members.lock"), true)?;
         atomic::write(
-            &self.devices().join(format!("{}.json", peer.id())),
+            &self.device_file(peer.id),
             &Member {
                 schema: 1,
                 peer: peer.clone(),
@@ -179,17 +181,17 @@ impl ShareStore {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let mut key = [0; 32];
-            let member = hex::decode_to_slice(&id, &mut key)
+            let member = id
+                .parse()
                 .context("unexpected file name")
-                .and_then(|()| self.member(&key));
+                .and_then(|id| self.member(id));
             match member {
                 Ok(Some(peer)) => members.peers.push(peer),
                 Ok(None) => {}
                 Err(error) => members.damaged.push(DamagedMember { id, error }),
             }
         }
-        members.peers.sort_by_key(Peer::id);
+        members.peers.sort_by_key(|peer| peer.id);
         members.damaged.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(members)
     }
@@ -202,22 +204,18 @@ impl ShareStore {
         let _lock = FileLock::acquire(&self.directory().join("members.lock"), true)?;
         let members = self.members()?;
         let readable = members.peers.into_iter().map(|peer| Revoked {
-            id: peer.id(),
+            id: peer.id,
             name: Some(peer.name),
         });
-        let damaged = members
-            .damaged
-            .into_iter()
-            .map(|record| Revoked {
-                id: record.id.to_ascii_lowercase(),
+        let damaged = members.damaged.into_iter().filter_map(|record| {
+            Some(Revoked {
+                id: record.id.parse().ok()?,
                 name: None,
             })
-            .filter(|record| {
-                record.id.len() == 64 && record.id.bytes().all(|c| c.is_ascii_hexdigit())
-            });
+        });
         let matches: Vec<_> = readable
             .chain(damaged)
-            .filter(|device| device.id.starts_with(&prefix))
+            .filter(|device| device.id.to_string().starts_with(&prefix))
             .collect();
         ensure!(!matches.is_empty(), "no registered device matches that ID");
         ensure!(
@@ -225,7 +223,7 @@ impl ShareStore {
             "device ID prefix is ambiguous; use a longer ID"
         );
         let device = matches.into_iter().next().unwrap();
-        fs::remove_file(self.devices().join(format!("{}.json", device.id)))?;
+        fs::remove_file(self.device_file(device.id))?;
         Ok(device)
     }
 }
@@ -233,6 +231,7 @@ impl ShareStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::peer;
     fn fixture() -> Result<(tempfile::TempDir, ShareStore)> {
         let d = tempfile::tempdir()?;
         let p = d.path().join("repo.git");
@@ -246,16 +245,12 @@ mod tests {
         let other = d.path().join("other.git");
         fs::create_dir(&other)?;
         let b = ShareStore::register(d.path().join("state"), &other)?;
-        let peer = Peer {
-            name: "Guest".into(),
-            key: [1; 32],
-            ssh_key: [3; 32],
-        };
-        a.grant(&peer)?;
-        assert!(a.member(&peer.key)?.is_some());
-        assert!(b.member(&peer.key)?.is_none());
+        let guest = peer("Guest", 1);
+        a.grant(&guest)?;
+        assert!(a.member(guest.id)?.is_some());
+        assert!(b.member(guest.id)?.is_none());
         fs::write(a.repository().join("objects.dat"), b"keep Git data")?;
-        a.revoke(&peer.short_id())?;
+        a.revoke(&guest.short_id())?;
         assert!(a.members()?.is_empty());
         assert_eq!(
             fs::read(a.repository().join("objects.dat"))?,
@@ -275,11 +270,7 @@ mod tests {
         fs::copy(a.repository().join(MARKER), copy.join(MARKER))?;
         let b = ShareStore::register(d.path().join("state"), &copy)?;
         assert_ne!(a.id(), b.id());
-        let guest = Peer {
-            name: "Guest".into(),
-            key: [1; 32],
-            ssh_key: [3; 32],
-        };
+        let guest = peer("Guest", 1);
         a.grant(&guest)?;
         let unshared_copy = d.path().join("unshared copy.git");
         fs::create_dir(&unshared_copy)?;
@@ -301,16 +292,11 @@ mod tests {
     fn ambiguous_device_prefix_never_revokes_either_device() -> Result<()> {
         let (_d, a) = fixture()?;
         let mut key = [1; 32];
-        a.grant(&Peer {
-            name: "same".into(),
-            key,
-            ssh_key: [3; 32],
-        })?;
+        a.grant(&peer("same", 1))?;
         key[31] = 2;
         a.grant(&Peer {
-            name: "same".into(),
-            key,
-            ssh_key: [3; 32],
+            id: key.into(),
+            ..peer("same", 1)
         })?;
         assert!(a.revoke("01010101").is_err());
         assert_eq!(a.members()?.peers.len(), 2);
@@ -320,31 +306,23 @@ mod tests {
     #[test]
     fn damaged_record_hides_no_device_and_can_itself_be_revoked() -> Result<()> {
         let (_d, a) = fixture()?;
-        let healthy = Peer {
-            name: "Healthy".into(),
-            key: [1; 32],
-            ssh_key: [3; 32],
-        };
+        let healthy = peer("Healthy", 1);
         a.grant(&healthy)?;
-        let damaged_key = [2; 32];
-        fs::write(
-            a.devices()
-                .join(format!("{}.json", hex::encode(damaged_key))),
-            b"",
-        )?;
+        let damaged = DeviceId::from([2; 32]);
+        fs::write(a.device_file(damaged), b"")?;
         fs::write(a.devices().join("02020202-copy.json"), b"{}")?;
         let members = a.members()?;
         assert_eq!(members.peers, std::slice::from_ref(&healthy));
         assert_eq!(members.damaged.len(), 2);
-        assert!(
-            a.member(&damaged_key).is_err(),
-            "damaged record granted access"
-        );
+        assert!(a.member(damaged).is_err(), "damaged record granted access");
         // The stray file is reported, but is not a device that can be revoked.
         let revoked = a.revoke("02020202")?;
-        assert_eq!((revoked.id, revoked.name), (hex::encode(damaged_key), None));
-        assert!(a.member(&damaged_key)?.is_none());
-        assert_eq!(a.revoke(&healthy.id())?.name.as_deref(), Some("Healthy"));
+        assert_eq!((revoked.id, revoked.name), (damaged, None));
+        assert!(a.member(damaged)?.is_none());
+        assert_eq!(
+            a.revoke(&healthy.id.to_string())?.name.as_deref(),
+            Some("Healthy")
+        );
         assert!(a.members()?.peers.is_empty());
         assert!(a.devices().join("02020202-copy.json").exists());
         Ok(())

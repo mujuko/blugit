@@ -125,7 +125,7 @@ async fn revoked_devices_cannot_authenticate_or_start_a_new_exec() -> Result<()>
     let f = Fixture::registered()?;
     let (stream, _stop, task) = f.start();
     let session = connect(stream, &f.guest, &f.endpoint).await?;
-    f.share.revoke(&f.guest.peer().id())?;
+    f.share.revoke(&f.guest.peer().id.to_string())?;
     let refused = session.exec(GitService::ReceivePack, false).await;
     let error = refused.err().context("revoked device started Git")?;
     assert!(
@@ -243,7 +243,7 @@ async fn revocation_after_exec_allows_the_authorized_transfer_to_finish() -> Res
     let (stream, _stop, task) = f.start();
     let session = connect(stream, &f.guest, &f.endpoint).await?;
     let channel = session.exec(GitService::UploadPack, false).await?;
-    f.share.revoke(&f.guest.peer().id())?;
+    f.share.revoke(&f.guest.peer().id.to_string())?;
     complete(channel, session).await?;
     timeout(Duration::from_secs(2), task).await???;
     Ok(())

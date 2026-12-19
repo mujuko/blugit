@@ -38,10 +38,7 @@ async fn approval_pins_keys_only_after_confirmation_and_repeat_join_skips_prompt
     assert_eq!(endpoint, f.endpoint);
     assert_eq!(host, *f.host.peer());
     assert_eq!(trust.host(&endpoint)?.unwrap(), host);
-    assert_eq!(
-        f.share.member(&f.guest.peer().key)?.unwrap(),
-        *f.guest.peer()
-    );
+    assert_eq!(f.share.member(f.guest.peer().id)?.unwrap(), *f.guest.peer());
 
     let (a, b) = tokio::io::duplex(67);
     let (host, guest) = tokio::join!(
@@ -70,7 +67,7 @@ async fn modified_share_or_ssh_keys_fail_authentication_and_are_not_saved() -> R
             relay_host.write_all(&magic).await?;
             let mut request: Request = framing::receive_json(&mut relay_guest).await?;
             if tamper == "guest_ssh" {
-                request.peer.ssh_key = [42; 32];
+                request.peer.ssh_key = [42; 32].into();
             }
             framing::send_json(&mut relay_host, &request).await?;
             let mut response: Response = framing::receive_json(&mut relay_host).await?;
@@ -79,7 +76,7 @@ async fn modified_share_or_ssh_keys_fail_authentication_and_are_not_saved() -> R
                     reply.share = bogus_share;
                 }
                 if tamper == "host_ssh" {
-                    reply.host.ssh_key = [42; 32];
+                    reply.host.ssh_key = [42; 32].into();
                 }
             }
             framing::send_json(&mut relay_guest, &response).await?;
@@ -143,8 +140,8 @@ async fn wrong_repository_or_changed_host_keys_never_prompt_or_overwrite() -> Re
         let mut pinned = f.host.peer().clone();
         match case {
             "share" => endpoint.share = ShareId::generate(),
-            "device" => pinned.key = [42; 32],
-            _ => pinned.ssh_key = [42; 32],
+            "device" => pinned.id = [42; 32].into(),
+            _ => pinned.ssh_key = [42; 32].into(),
         }
         let trust = TrustStore::new(f.guest.root().into());
         trust.pin(&endpoint, &pinned)?;
@@ -211,7 +208,7 @@ async fn refusals_are_sent_as_codes_that_the_guest_can_act_on() -> Result<()> {
 async fn same_device_cannot_replace_its_registered_ssh_key() -> Result<()> {
     let f = Fixture::new()?;
     let mut known = f.guest.peer().clone();
-    known.ssh_key = [43; 32];
+    known.ssh_key = [43; 32].into();
     f.share.grant(&known)?;
     let (server, mut notices) = f.server();
     let (a, b) = tokio::io::duplex(4096);
@@ -295,7 +292,7 @@ async fn registration_flushes_the_buffered_bridge_before_returning() -> Result<(
     })
     .await?;
     host?;
-    assert_eq!(guest?.1.key, f.host.peer().key);
-    assert!(f.share.member(&f.guest.peer().key)?.is_some());
+    assert_eq!(guest?.1.id, f.host.peer().id);
+    assert!(f.share.member(f.guest.peer().id)?.is_some());
     Ok(())
 }

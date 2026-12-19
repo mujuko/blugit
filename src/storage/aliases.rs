@@ -287,11 +287,7 @@ mod tests {
             channel: Channel::try_from(7)?,
             share: ShareId::generate(),
         };
-        let mut host = crate::model::Peer {
-            name: "Host".into(),
-            key: [1; 32],
-            ssh_key: [2; 32],
-        };
+        let mut host = crate::test_support::peer("Host", 1);
         trust.pin(&endpoint, &host)?;
         store.reserve(&demo)?.save(&endpoint)?;
         // The same repository reached on another channel still shares one host key.
@@ -305,7 +301,7 @@ mod tests {
             [(demo.clone(), endpoint.clone()), (second.clone(), moved)]
         );
         assert_eq!(names.damaged[0].0, broken);
-        host.key = [9; 32];
+        host.id = [9; 32].into();
         let error = trust.check_keys(&endpoint, &host).unwrap_err().to_string();
         assert!(
             error.contains("blugit forget demo, blugit forget second"),

@@ -84,7 +84,7 @@ impl Server {
         .context("registration handshake timed out")??;
 
         // Only prompt after the peer has proved possession of its device key.
-        let known = self.share.member(&peer.key)?;
+        let known = self.share.member(peer.id)?;
         if let Some(member) = &known {
             if member.ssh_key != peer.ssh_key {
                 send_status(&mut secure, messages::DENIED).await?;
@@ -102,7 +102,7 @@ impl Server {
             if known.is_some() {
                 // Never re-grant access revoked during a repeat join.
                 ensure!(
-                    self.share.member(&peer.key)? == known,
+                    self.share.member(peer.id)? == known,
                     "device access changed during registration"
                 );
             } else {

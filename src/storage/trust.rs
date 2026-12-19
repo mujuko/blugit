@@ -41,7 +41,7 @@ impl TrustStore {
         let Some(known) = self.host(e)? else {
             return Ok(());
         };
-        if known.key == host.key && known.ssh_key == host.ssh_key {
+        if known.id == host.id && known.ssh_key == host.ssh_key {
             return Ok(());
         }
         let names = AliasStore::new(self.root.clone())
@@ -99,11 +99,7 @@ mod tests {
             share: ShareId::generate(),
             channel: Channel::try_from(7)?,
         };
-        let peer = Peer {
-            name: "Host".into(),
-            key: [1; 32],
-            ssh_key: [3; 32],
-        };
+        let peer = crate::test_support::peer("Host", 1);
         store.pin(&e, &peer)?;
         assert_eq!(store.host(&e)?, Some(peer));
         let mut different = e;

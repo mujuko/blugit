@@ -25,6 +25,15 @@ pub(crate) fn endpoint(share: ShareId) -> Endpoint {
     }
 }
 
+/// A device that exists only as a record. The number stands for its keys.
+pub(crate) fn peer(name: &str, number: u8) -> Peer {
+    Peer {
+        name: name.into(),
+        id: [number; 32].into(),
+        ssh_key: [!number; 32].into(),
+    }
+}
+
 /// A host sharing one repository, and a guest that has not registered yet. Test
 /// modules add what they need to start their own layer.
 pub(crate) struct Fixture {
