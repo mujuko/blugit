@@ -307,12 +307,20 @@ async fn execute(command: Command, root: PathBuf) -> Result<()> {
         }
         Command::Peers { repository } => {
             let share = ShareStore::load(root, &repository)?;
-            let peers = share.members()?;
-            if peers.is_empty() {
+            let members = share.members()?;
+            if members.is_empty() {
                 println!("No registered devices.");
             }
-            for peer in peers {
+            for peer in members.peers {
                 println!("{}\t{}", peer.id(), peer.name);
+            }
+            for record in members.damaged {
+                anstream::eprintln!(
+                    "{ATTENTION}!{ATTENTION:#} Cannot read the record of device {}: {:#}\
+                     \n  The device has no access. Remove the record with blugit revoke, then register it again.",
+                    record.id,
+                    record.error
+                );
             }
         }
         Command::Revoke {
@@ -320,11 +328,11 @@ async fn execute(command: Command, root: PathBuf) -> Result<()> {
             device_id,
         } => {
             let share = ShareStore::load(root, &repository)?;
-            let peer = share.revoke(&device_id)?;
+            let device = share.revoke(&device_id)?;
             println!(
                 "Revoked {} [{}]. New connections will be refused.",
-                peer.name,
-                peer.short_id()
+                device.name.as_deref().unwrap_or("unreadable record"),
+                &device.id[..12]
             );
         }
         _ => unreachable!("hosting is handled separately"),

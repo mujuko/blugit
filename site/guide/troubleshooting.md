@@ -64,6 +64,7 @@ blugit のメッセージは英語で表示されます。表示されたメッ�
 
 | メッセージ | 意味と対処 |
 |---|---|
+| `Cannot read the record of device …` | その端末の登録記録が壊れています。その端末だけ接続できません。`blugit revoke` に表示されたIDを指定して記録を消し、ゲストで `blugit join` し直してください |
 | `host requires a bare repository: git init --bare <path>` | 共有できるのは bare リポジトリだけです。[講座：ホスト①](/guide/#host)の手順で作ってください |
 | `another blugit process holds …` | このPCで、すでに別の `blugit host` が動いています。先にそちらを止めてください |
 | `bind RFCOMM channel; omit --channel for automatic allocation` | `--channel` で指定した番号が使用中です。別の番号にするか、`--channel` を外してください |

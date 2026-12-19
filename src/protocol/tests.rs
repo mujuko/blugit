@@ -207,7 +207,7 @@ async fn same_device_cannot_replace_its_registered_ssh_key() -> Result<()> {
     );
     assert!(host.is_err() && guest.is_err());
     assert!(notices.try_recv().is_err());
-    assert_eq!(f.share.members()?, vec![known]);
+    assert_eq!(f.share.members()?.peers, vec![known]);
     Ok(())
 }
 

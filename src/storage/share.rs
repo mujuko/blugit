@@ -28,6 +28,29 @@ struct Member {
     peer: Peer,
 }
 
+/// A member record that cannot be read. It grants no access, but must neither
+/// hide the other devices nor prevent their access from being revoked.
+#[derive(Debug)]
+pub struct DamagedMember {
+    pub id: String,
+    pub error: anyhow::Error,
+}
+#[derive(Debug, Default)]
+pub struct Members {
+    pub peers: Vec<Peer>,
+    pub damaged: Vec<DamagedMember>,
+}
+impl Members {
+    pub fn is_empty(&self) -> bool {
+        self.peers.is_empty() && self.damaged.is_empty()
+    }
+}
+pub struct Revoked {
+    pub id: String,
+    /// Unknown when the record was damaged.
+    pub name: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct ShareStore {
     root: PathBuf,
@@ -133,56 +156,72 @@ impl ShareStore {
             },
         )
     }
-    pub fn members(&self) -> Result<Vec<Peer>> {
+    pub fn members(&self) -> Result<Members> {
         let entries = match fs::read_dir(self.devices()) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Members::default()),
             Err(e) => return Err(e.into()),
         };
-        let mut peers = Vec::new();
+        let mut members = Members::default();
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let name = path
+            let id = path
                 .file_stem()
-                .and_then(|s| s.to_str())
-                .context("invalid member filename")?;
-            ensure!(
-                name.len() == 64 && name.bytes().all(|c| c.is_ascii_hexdigit()),
-                "invalid member filename"
-            );
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
             let mut key = [0; 32];
-            hex::decode_to_slice(name, &mut key)?;
-            if let Some(peer) = self.member(&key)? {
-                peers.push(peer);
+            let member = hex::decode_to_slice(&id, &mut key)
+                .context("unexpected file name")
+                .and_then(|()| self.member(&key));
+            match member {
+                Ok(Some(peer)) => members.peers.push(peer),
+                Ok(None) => {}
+                Err(error) => members.damaged.push(DamagedMember { id, error }),
             }
         }
-        peers.sort_by_key(Peer::id);
-        Ok(peers)
+        members.peers.sort_by_key(Peer::id);
+        members.damaged.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(members)
     }
-    pub fn revoke(&self, prefix: &str) -> Result<Peer> {
+    pub fn revoke(&self, prefix: &str) -> Result<Revoked> {
         ensure!(
             (8..=64).contains(&prefix.len()) && prefix.bytes().all(|c| c.is_ascii_hexdigit()),
             "device ID must be 8..64 hex digits"
         );
         let prefix = prefix.to_ascii_lowercase();
         let _lock = FileLock::acquire(&self.directory().join("members.lock"), true)?;
-        let matches: Vec<_> = self
-            .members()?
+        let members = self.members()?;
+        let readable = members.peers.into_iter().map(|peer| Revoked {
+            id: peer.id(),
+            name: Some(peer.name),
+        });
+        let damaged = members
+            .damaged
             .into_iter()
-            .filter(|peer| peer.id().starts_with(&prefix))
+            .map(|record| Revoked {
+                id: record.id.to_ascii_lowercase(),
+                name: None,
+            })
+            .filter(|record| {
+                record.id.len() == 64 && record.id.bytes().all(|c| c.is_ascii_hexdigit())
+            });
+        let matches: Vec<_> = readable
+            .chain(damaged)
+            .filter(|device| device.id.starts_with(&prefix))
             .collect();
         ensure!(!matches.is_empty(), "no registered device matches that ID");
         ensure!(
             matches.len() == 1,
             "device ID prefix is ambiguous; use a longer ID"
         );
-        let peer = matches.into_iter().next().unwrap();
-        fs::remove_file(self.devices().join(format!("{}.json", peer.id())))?;
-        Ok(peer)
+        let device = matches.into_iter().next().unwrap();
+        fs::remove_file(self.devices().join(format!("{}.json", device.id)))?;
+        Ok(device)
     }
 }
 
@@ -253,8 +292,40 @@ mod tests {
             ssh_key: [3; 32],
         })?;
         assert!(a.revoke("01010101").is_err());
-        assert_eq!(a.members()?.len(), 2);
+        assert_eq!(a.members()?.peers.len(), 2);
         assert!(a.revoke("../devices").is_err());
+        Ok(())
+    }
+    #[test]
+    fn damaged_record_hides_no_device_and_can_itself_be_revoked() -> Result<()> {
+        let (_d, a) = fixture()?;
+        let healthy = Peer {
+            name: "Healthy".into(),
+            key: [1; 32],
+            ssh_key: [3; 32],
+        };
+        a.grant(&healthy)?;
+        let damaged_key = [2; 32];
+        fs::write(
+            a.devices()
+                .join(format!("{}.json", hex::encode(damaged_key))),
+            b"",
+        )?;
+        fs::write(a.devices().join("02020202-copy.json"), b"{}")?;
+        let members = a.members()?;
+        assert_eq!(members.peers, [healthy.clone()]);
+        assert_eq!(members.damaged.len(), 2);
+        assert!(
+            a.member(&damaged_key).is_err(),
+            "damaged record granted access"
+        );
+        // The stray file is reported, but is not a device that can be revoked.
+        let revoked = a.revoke("02020202")?;
+        assert_eq!((revoked.id, revoked.name), (hex::encode(damaged_key), None));
+        assert!(a.member(&damaged_key)?.is_none());
+        assert_eq!(a.revoke(&healthy.id())?.name.as_deref(), Some("Healthy"));
+        assert!(a.members()?.peers.is_empty());
+        assert!(a.devices().join("02020202-copy.json").exists());
         Ok(())
     }
     #[cfg(unix)]

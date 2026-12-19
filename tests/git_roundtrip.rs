@@ -415,6 +415,36 @@ fn restart_revocation_and_repository_switch_preserve_boundaries() {
 }
 
 #[test]
+fn damaged_device_record_does_not_block_managing_the_others() {
+    let h = Harness::new();
+    h.join();
+    let devices = fs::read_dir(h.host_state.join("shares"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("devices");
+    let damaged = "ab".repeat(32);
+    fs::write(devices.join(format!("{damaged}.json")), b"{").unwrap();
+    let repository = h.repository.as_os_str();
+    let peers = h.host_cli(&[OsStr::new("peers"), repository]);
+    assert!(peers.status.success());
+    let listed = String::from_utf8(peers.stdout).unwrap();
+    assert_eq!(listed.lines().count(), 1, "{listed}");
+    assert!(String::from_utf8_lossy(&peers.stderr).contains(&damaged));
+    for id in [listed.split_whitespace().next().unwrap(), &damaged] {
+        let revoked = h.host_cli(&[OsStr::new("revoke"), repository, OsStr::new(id)]);
+        assert!(
+            revoked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&revoked.stderr)
+        );
+    }
+    assert_eq!(fs::read_dir(devices).unwrap().count(), 0);
+}
+
+#[test]
 fn another_host_cannot_replace_the_running_share() {
     let h = Harness::new();
     let other = h.root.join("other.git");
