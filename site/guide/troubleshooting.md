@@ -71,6 +71,7 @@ blugit のメッセージは英語で表示されます。表示されたメッ�
 | `Bluetooth is switched off` | Bluetooth がオフになっています（Linux）。オンにしてください |
 | `connect to BlueZ; is bluetoothd running?` | Bluetooth のサービスが動いていません（Linux）。BlueZ が入っていて、起動しているか確かめてください |
 | `Bluetooth connection failed; check the host address and channel` | ホストにつながりませんでした。ホストが共有中か、Bluetooth がオンか、距離が離れすぎていないか確かめてください |
+| `connected, but could not save the host's new channel` | 操作は成功しています。新しい接続口の番号を保存できなかったので、次の接続でも探し直します。続くようなら、保存先に書き込めるか確かめてください |
 | `SSH public key authentication refused` | 登録が無効です。[clone や push を断られる](#clone-や-push-を断られる)を見てください |
 | `repository not registered; run blugit join first` | その登録名は、このPCに登録されていません |
 | `Connection limit reached; try again later` | ホストへの同時接続が上限（16件）に達しています（ホストの画面に表示）。少し待ってからやり直してください |

@@ -37,8 +37,12 @@ pub async fn connect_named(device: &Device, name: &Alias) -> Result<crate::ssh::
         format!("name {name} is not registered on this device; run blugit join CODE {name}")
     })?;
     let (session, resolved) = connect_resolved(device, &endpoint).await?;
-    if resolved.channel != endpoint.channel {
-        aliases.refresh_contact(name, &endpoint, &resolved)?;
+    // The channel is only a hint for next time. Failing to save it must not
+    // discard a connection that has already authenticated the right repository.
+    if resolved.channel != endpoint.channel
+        && let Err(error) = aliases.refresh_contact(name, &endpoint, &resolved)
+    {
+        eprintln!("blugit: connected, but could not save the host's new channel: {error:#}");
     }
     Ok(session)
 }

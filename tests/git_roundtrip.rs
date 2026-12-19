@@ -551,6 +551,35 @@ fn moved_channel_is_authenticated_and_cached_without_reenrollment() {
     assert_eq!(fs::read(&trust_path).unwrap(), pinned);
 }
 
+#[test]
+fn an_unsaved_channel_does_not_discard_an_authenticated_connection() {
+    let mut h = Harness::new();
+    h.join();
+    h.ok(&h.root, &["clone", "blugit://demo", "work"]);
+    let work = h.root.join("work");
+    let alias_path = h.guest_state.join("aliases/alias-demo.json");
+    let before = fs::read(&alias_path).unwrap();
+    h.routes = Some(serde_json::json!({"12":h.host.address}).to_string());
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(h.guest_state.join("aliases/alias-demo.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let fetched = h.git(&work, &[OsStr::new("fetch")]);
+    let errors = String::from_utf8_lossy(&fetched.stderr);
+    assert!(fetched.status.success(), "{errors}");
+    assert!(
+        errors.contains("could not save the host's new channel"),
+        "{errors}"
+    );
+    assert_eq!(fs::read(&alias_path).unwrap(), before);
+    drop(lock);
+    h.ok(&work, &["fetch"]);
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&alias_path).unwrap()).unwrap();
+    assert_eq!(saved["endpoint"]["channel"], 12);
+}
+
 #[cfg(unix)]
 #[test]
 fn ctrl_c_drains_git_instead_of_interrupting_its_receive_hook() {
